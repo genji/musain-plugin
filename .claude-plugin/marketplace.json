@@ -1,0 +1,16 @@
+{
+  "name": "commonplace",
+  "owner": {
+    "name": "Nicolas Le Roux"
+  },
+  "plugins": [
+    {
+      "name": "commonplace",
+      "source": "./core",
+      "description": "Learning commons plugin: records how skills are used, on your computer only, and sends the reports a task defines."
+    }
+  ],
+  "metadata": {
+    "description": "Plugin of the learning commons."
+  }
+}
