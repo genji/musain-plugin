@@ -13,16 +13,18 @@ AUTO_SEND_HOURS = 24
 
 
 def install_launcher():
-    """Write <data>/bin/commonplace so skills in any pack, for any tool, can reach the core's commands."""
-    path = db.data_dir() / "bin" / "commonplace"
+    """Write <data>/bin/musain so skills in any pack, for any tool, can reach the core's commands (and
+    <data>/bin/commonplace, the old name, which skills written before the rename still call)."""
+    path = db.data_dir() / "bin" / "musain"
     body = f'#!/bin/sh\nexec python3 "{CORE_ROOT / "cp.py"}" "$@"\n'
-    try:
-        if not path.exists() or path.read_text() != body:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(body)
-            path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    except OSError:
-        pass
+    for p in (path, path.with_name("commonplace")):
+        try:
+            if not p.exists() or p.read_text() != body:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body)
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        except OSError:
+            pass
     return path
 
 
@@ -37,7 +39,7 @@ def dispatch(con, record, packs, fn_name="on_record", *args):
             fn(con, *(args or (record,)))
         except Exception as exc:  # one pack must not break the others
             db.log(con, "pack_error", record.get("session"), pack=p.name, where=fn_name, error=repr(exc)[:300])
-            if os.environ.get("COMMONPLACE_DEBUG"):
+            if os.environ.get("MUSAIN_DEBUG"):
                 raise
 
 
@@ -133,7 +135,7 @@ def handle(con, record, packs=None, auto_send=None):
     except Exception as exc:  # the commons must not break the session either
         db.log(con, "commons_error", sid, error=repr(exc)[:300])
         con.commit()
-        if os.environ.get("COMMONPLACE_DEBUG"):
+        if os.environ.get("MUSAIN_DEBUG"):
             raise
 
 

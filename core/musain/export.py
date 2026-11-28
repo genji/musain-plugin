@@ -77,9 +77,9 @@ def delete_key(con):
 
 def server_url(url=None):
     import os
-    url = url or os.environ.get("COMMONPLACE_URL")
+    url = url or os.environ.get("MUSAIN_URL")
     if not url:
-        raise SystemExit("No website address: pass --url or set COMMONPLACE_URL.")
+        raise SystemExit("No website address: pass --url or set MUSAIN_URL.")
     return url.rstrip("/")
 
 
@@ -121,7 +121,7 @@ def upload(con, packs, url=None, yes=False, out=None, ask=input):
 def auto_send(con, packs, url=None, hours=24):
     """Only when the person turned on auto-approval: send the counts at most once a day."""
     import os
-    url = url or os.environ.get("COMMONPLACE_URL")
+    url = url or os.environ.get("MUSAIN_URL")
     if db.needs_approval(con) or not url:
         return False
     last = [e["ts"] for e in db.events(con, "uploaded")]

@@ -1,13 +1,13 @@
 {
-  "name": "commonplace",
+  "name": "musain",
   "owner": {
     "name": "Nicolas Le Roux"
   },
   "plugins": [
     {
-      "name": "commonplace",
+      "name": "musain",
       "source": "./core",
-      "description": "Learning commons plugin: records how skills are used, on your computer only, and sends the reports a task defines."
+      "description": "Learning commons plugin: records how skills are used, on your computer only, and sends the reports an area defines."
     }
   ],
   "metadata": {

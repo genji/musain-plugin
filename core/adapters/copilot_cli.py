@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""GitHub Copilot CLI adapter (user hooks in ~/.copilot/hooks/commonplace.json, written by
-`commonplace setup copilot`). The hooks use the VS Code compatible event names, whose fields are
+"""GitHub Copilot CLI adapter (user hooks in ~/.copilot/hooks/musain.json, written by
+`musain setup copilot`). The hooks use the VS Code compatible event names, whose fields are
 snake_case, the same shape as Claude Code's:
 
     SessionStart     -> session_start     UserPromptSubmit -> prompt
@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from commonplace import hookio, records  # noqa: E402
+from musain import hookio, records  # noqa: E402
 
 TOOL = "copilot_cli"
 SHELLS = ("bash", "powershell")

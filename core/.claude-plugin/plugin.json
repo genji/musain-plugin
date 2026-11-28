@@ -1,7 +1,7 @@
 {
-  "name": "commonplace",
+  "name": "musain",
   "version": "0.3.0",
-  "description": "Core of commonplace: records how your skills are used, on your computer only, for the skill packs you install. Sends counts only when you say so.",
+  "description": "Core of musain: records how your skills are used, on your computer only, for the skill packs you install. Sends counts only when you say so.",
   "author": {"name": "Nicolas Le Roux"},
   "license": "Apache-2.0"
 }

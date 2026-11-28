@@ -1,4 +1,4 @@
-"""Command line: commonplace <command> (or python3 cp.py <command>).
+"""Command line: musain <command> (or python3 cp.py <command>).
 
 report          my numbers, from every installed pack
 packs           list the installed packs and what each one records
@@ -9,9 +9,9 @@ export          write my counts (no text, no commands, no file names) to a file 
 aggregate       pool several exports into one table or an HTML page, each person capped
 page            the local page: numbers per pack, on this computer only
 arm             draw or reuse a skill version for a study (used by skills of packs that randomise)
-commons ...     skills served by a commons server: login, install, status, preview, send (see `commonplace commons`)
+commons ...     skills served by a commons server: login, install, status, preview, send (see `musain commons`)
 setup <tool>    add the hooks to codex, cursor, copilot or gemini (Claude Code uses the plugin)
-<pack> ...      a pack's own commands, used by its skills (for example: commonplace citations extract main.tex)
+<pack> ...      a pack's own commands, used by its skills (for example: musain citations extract main.tex)
 """
 
 import argparse
@@ -66,7 +66,7 @@ def list_packs(packs, out=None):
 
 def arm(con, packs, argv, out=None):
     out = out or sys.stdout
-    ap = argparse.ArgumentParser(prog="commonplace arm")
+    ap = argparse.ArgumentParser(prog="musain arm")
     ap.add_argument("pack")
     ap.add_argument("kind")
     ap.add_argument("--study")
@@ -105,7 +105,7 @@ def main(argv=None, packs=None):
         finally:
             con.close()
 
-    ap = argparse.ArgumentParser(prog="commonplace", description=__doc__,
+    ap = argparse.ArgumentParser(prog="musain", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("report")

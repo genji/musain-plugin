@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cursor adapter (user hooks in ~/.cursor/hooks.json, written by `commonplace setup cursor`).
+"""Cursor adapter (user hooks in ~/.cursor/hooks.json, written by `musain setup cursor`).
 
     sessionStart       -> session_start     beforeSubmitPrompt -> prompt
     sessionEnd         -> session_end       afterAgentResponse -> turn_end (the assistant's final text)
@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from commonplace import hookio, records  # noqa: E402
+from musain import hookio, records  # noqa: E402
 
 TOOL = "cursor"
 

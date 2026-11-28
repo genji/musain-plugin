@@ -112,7 +112,7 @@ def run(to_records, stdout=None, notices=False):
     With notices=True, a session start prints {"systemMessage": ...} when a commons skill changed version,
     which Claude Code shows to the user."""
     try:
-        if not os.environ.get("COMMONPLACE_OFF"):
+        if not os.environ.get("MUSAIN_OFF"):
             payload = json.load(sys.stdin)
             records = to_records(payload)
             if records:
@@ -128,8 +128,8 @@ def run(to_records, stdout=None, notices=False):
                 finally:
                     con.close()
     except Exception as exc:  # never break the session
-        if os.environ.get("COMMONPLACE_DEBUG"):
-            print(f"commonplace hook error: {exc!r}", file=sys.stderr)
+        if os.environ.get("MUSAIN_DEBUG"):
+            print(f"musain hook error: {exc!r}", file=sys.stderr)
     if stdout is not None:
         print(stdout)
     return 0

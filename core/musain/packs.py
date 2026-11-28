@@ -1,6 +1,6 @@
 """Skill packs. A pack is a folder holding:
 
-    commonplace-pack.json   manifest (below)
+    musain-pack.json   manifest (below)
     skills/<name>/SKILL.md  its skills
     metrics.py              optional functions the core calls (all optional):
         SCHEMA                      SQL for the pack's own tables
@@ -12,7 +12,7 @@
         export_rows(con)            rows of counts to send (metrics declared in the manifest)
         report(con, out)            the person's own numbers, as text
         page(con, sub, named)       an HTML section for the local page
-        cli(con, argv)              `commonplace <pack> ...` subcommands used by the pack's skills
+        cli(con, argv)              `musain <pack> ...` subcommands used by the pack's skills
     arms/<kind>/*.md        versions of a skill, when "randomise" is true
     register.py + hooks/    tells the core the pack is installed in this session (see active())
 
@@ -31,7 +31,8 @@ import time
 from pathlib import Path
 
 
-MANIFEST = "commonplace-pack.json"
+MANIFEST = "musain-pack.json"
+OLD_MANIFEST = "commonplace-pack.json"       # packs written before the rename
 MAX_DEPTH = 6
 
 
@@ -87,9 +88,10 @@ class Pack:
 
 def _manifests(root, depth=0):
     root = Path(root)
-    if (root / MANIFEST).is_file():
-        yield root / MANIFEST
-        return
+    for name in (MANIFEST, OLD_MANIFEST):
+        if (root / name).is_file():
+            yield root / name
+            return
     if depth >= MAX_DEPTH:
         return
     try:
@@ -102,7 +104,7 @@ def _manifests(root, depth=0):
 
 
 def env_roots():
-    return [Path(p) for p in os.environ.get("COMMONPLACE_PACKS", "").split(os.pathsep) if p]
+    return [Path(p) for p in os.environ.get("MUSAIN_PACKS", "").split(os.pathsep) if p]
 
 
 def discover(roots):
@@ -121,7 +123,7 @@ def discover(roots):
                 continue
             if name in found and found[name].root != m.parent:
                 # Several installed copies (plugin caches keep old versions): keep the newest.
-                if root != found[name]._from or m.stat().st_mtime <= (found[name].root / MANIFEST).stat().st_mtime:
+                if root != found[name]._from or m.stat().st_mtime <= next(_manifests(found[name].root)).stat().st_mtime:
                     continue
             p = Pack(m.parent, manifest)
             p._from = root
@@ -164,7 +166,7 @@ def _registered(folder):
 
 
 def active(session=None, wait=False):
-    """The packs in use: those listed in COMMONPLACE_PACKS (tools without plugins, tests), else those
+    """The packs in use: those listed in MUSAIN_PACKS (tools without plugins, tests), else those
     whose own plugin registered itself for this session (Claude Code, see each pack's register.py).
     At session start the packs' hooks run alongside the core's, so it waits briefly for them, then
     falls back to the latest session's packs. Without a session (the command line), latest session.

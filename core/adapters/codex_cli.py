@@ -8,7 +8,7 @@
 
 Codex loads a skill by reading its SKILL.md; there is no skill tool, so a skill counts as loaded when a
 shell command reads that file (inferred from the docs, not yet seen in a real session). Packs come from
-COMMONPLACE_PACKS. Built from the documented hook fields; not yet run against a real Codex session.
+MUSAIN_PACKS. Built from the documented hook fields; not yet run against a real Codex session.
 """
 
 import sys
@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from commonplace import hookio, records  # noqa: E402
+from musain import hookio, records  # noqa: E402
 
 TOOL = "codex_cli"
 

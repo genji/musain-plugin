@@ -4,7 +4,7 @@ The unit is a study: what the skill's work is about (for experiments, the questi
 answers). Its first use draws a version from a shuffled block holding each version twice; every
 later use of the same study, in any session and any tool, gets the same version. Versions are the
 files arms/<kind>/*.md of the pack; files starting with _ are parts shared by all versions.
-The skill's script prints the version's instructions followed by a mark "[commonplace draw N]",
+The skill's script prints the version's instructions followed by a mark "[musain draw N]",
 which links the answer to the draw when the turn ends.
 """
 
@@ -18,8 +18,8 @@ import time
 from . import store as db
 
 BLOCK_REPEATS = 2
-MARK = "[commonplace draw {}]"
-MARK_RX = re.compile(r"\[commonplace draw (\d+)\]")
+MARK = "[musain draw {}]"
+MARK_RX = re.compile(r"\[musain draw (\d+)\]")
 
 
 def arms(pack, kind):

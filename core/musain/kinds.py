@@ -8,7 +8,7 @@ is the folder's SKILL.md. Testing versions, serving them, the evidence, communit
 inside the files, so they work the same for every kind.
 
 To add a kind: add an entry to KINDS. To deliver a kind somewhere else than a skills folder (a hook, a tool's
-settings, a model's weights), give it its own installer in core/commonplace/commons.py (see INSTALLERS there).
+settings, a model's weights), give it its own installer in core/musain/commons.py (see INSTALLERS there).
 """
 
 import posixpath

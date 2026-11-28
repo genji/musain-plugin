@@ -6,7 +6,7 @@
                                       any other tool -> tool (write_file and replace count as edits)
     AfterAgent   -> turn_end (prompt_response)
 
-Gemini reads the hook's stdout as JSON, so this prints {}. Packs come from COMMONPLACE_PACKS.
+Gemini reads the hook's stdout as JSON, so this prints {}. Packs come from MUSAIN_PACKS.
 Built from the documented hook fields; not yet run against a real Gemini session.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from commonplace import hookio, records  # noqa: E402
+from musain import hookio, records  # noqa: E402
 
 TOOL = "gemini_cli"
 

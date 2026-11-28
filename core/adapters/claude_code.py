@@ -15,8 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from commonplace import hookio, records  # noqa: E402
-from commonplace.hookio import response_text, split_name  # noqa: E402,F401
+from musain import hookio, records  # noqa: E402
+from musain.hookio import response_text, split_name  # noqa: E402,F401
 
 TOOL = "claude_code"
 

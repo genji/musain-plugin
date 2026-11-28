@@ -1,15 +1,15 @@
 """The plugin's side of the learning commons.
 
 What happens on this computer:
-  - `commonplace commons join/install` connect to the shared server and install a skill. The installed
-    SKILL.md holds the version the SERVER drew for this user and period (the plugin never draws). At the
+  - `musain commons join/install` connect to the shared server and install a task. The installed
+    SKILL.md holds the skill the SERVER drew for this user and period (the plugin never draws). At the
     start of a session after the period ended, the plugin asks the server for the next draw and rewrites
     the file. (A first design had SKILL.md run a command that printed the instructions; in a real session
     the assistant refused to follow instructions fetched that way, so the text is now in the file itself.)
-  - Every session is logged in full, here only (table session_log), once a commons skill is installed.
-  - For each session where a commons skill was in use, one report is built from a fixed list of fields
-    (see REPORT_FIELDS). `commonplace commons preview` prints exactly what would be sent.
-  - Optionally, corrections the user made are sorted into the category's list by a prompt run on this
+  - Every session is logged in full, here only (table session_log), once a commons task is installed.
+  - For each session where a commons task was in use, one report is built from a fixed list of fields
+    (see REPORT_FIELDS). `musain commons preview` prints exactly what would be sent.
+  - Optionally, corrections the user made are sorted into the area's list by a prompt run on this
     computer; only the counts go into the report.
 """
 
@@ -30,11 +30,12 @@ from pathlib import Path
 from . import kinds, store as db
 
 FORMAT = 1
-REPORT_FIELDS = ("format", "report_id", "pseudonym", "skill", "version", "assignment_id", "day", "tool", "model",
+REPORT_FIELDS = ("format", "report_id", "pseudonym", "task", "skill", "assignment_id", "day", "tool", "model",
                  "model_group", "loaded", "metrics", "corrections")
 PUBLIC = "public"
 TIMEOUT = 4
 REBUILD_DAYS = 14          # reports of sessions this recent are rebuilt, so a late metric gets sent
+LOG_DAYS = 30              # the session log on this computer is pruned after this many days
 SHELL_KEEP = 4000
 CLOCK_SLACK = 300         # the server's clock and this one may differ a little
 
@@ -42,17 +43,19 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS session_log (id INTEGER PRIMARY KEY, ts REAL, session TEXT, kind TEXT, data TEXT);
 CREATE INDEX IF NOT EXISTS session_log_session ON session_log (session, id);
 CREATE TABLE IF NOT EXISTS commons_pseudonyms (community TEXT PRIMARY KEY, pseudonym TEXT);
-CREATE TABLE IF NOT EXISTS commons_skills (name TEXT PRIMARY KEY, community TEXT, category TEXT, folder TEXT, ts REAL,
+CREATE TABLE IF NOT EXISTS commons_tasks (name TEXT PRIMARY KEY, community TEXT, area TEXT, folder TEXT, ts REAL,
     description TEXT);
-CREATE TABLE IF NOT EXISTS commons_assignments (assignment_id INTEGER PRIMARY KEY, skill TEXT, version TEXT,
+CREATE TABLE IF NOT EXISTS commons_assignments (assignment_id INTEGER PRIMARY KEY, task TEXT, skill TEXT,
     chance REAL, start REAL, end REAL, text TEXT, note TEXT, spec TEXT, previous TEXT, noticed INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS commons_reports (report_id TEXT PRIMARY KEY, session TEXT, skill TEXT, body TEXT,
+CREATE TABLE IF NOT EXISTS commons_reports (report_id TEXT PRIMARY KEY, session TEXT, task TEXT, body TEXT,
     sent_hash TEXT, sent_ts REAL, evidence INTEGER);
-CREATE TABLE IF NOT EXISTS commons_collections (name TEXT PRIMARY KEY, skills TEXT, synced REAL);
+CREATE TABLE IF NOT EXISTS commons_collections (name TEXT PRIMARY KEY, tasks TEXT, synced REAL);
 CREATE TABLE IF NOT EXISTS commons_notices (id INTEGER PRIMARY KEY, text TEXT);
-CREATE TABLE IF NOT EXISTS commons_corrections (session TEXT, skill TEXT, counts TEXT, items TEXT, ts REAL,
-    PRIMARY KEY (session, skill));
-CREATE TABLE IF NOT EXISTS commons_accepted (skill TEXT, spec_hash TEXT, ts REAL, PRIMARY KEY (skill, spec_hash));
+CREATE TABLE IF NOT EXISTS commons_corrections (session TEXT, task TEXT, counts TEXT, items TEXT, ts REAL,
+    PRIMARY KEY (session, task));
+CREATE TABLE IF NOT EXISTS commons_built (report_id TEXT PRIMARY KEY, source TEXT);
+CREATE TABLE IF NOT EXISTS commons_accepted (task TEXT, spec_hash TEXT, ts REAL, PRIMARY KEY (task, spec_hash));
+CREATE TABLE IF NOT EXISTS commons_list (name TEXT PRIMARY KEY);
 """
 
 # Model groups, from the model's name. Open models are grouped by size in billions of parameters.
@@ -73,7 +76,41 @@ def model_group(model):
 
 
 def ensure(con):
+    rename_levels(con)
     db.ensure(con, SCHEMA)
+
+
+def rename_levels(con):
+    """Tables written before the rename (a skill had versions; now a task has skills) take the new names, once."""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "commons_skills" not in tables or "commons_tasks" in tables:
+        return
+    steps = ["ALTER TABLE commons_skills RENAME TO commons_tasks",
+             "ALTER TABLE commons_tasks RENAME COLUMN category TO area"]
+    if "commons_assignments" in tables:
+        steps += ["ALTER TABLE commons_assignments RENAME COLUMN skill TO task",
+                  "ALTER TABLE commons_assignments RENAME COLUMN version TO skill"]
+    for table, col in (("commons_reports", "skill"), ("commons_corrections", "skill"), ("commons_accepted", "skill"),
+                       ("commons_collections", "skills")):
+        if table in tables:
+            steps.append(f"ALTER TABLE {table} RENAME COLUMN {col} TO {col.replace('skill', 'task')}")
+    if con.in_transaction:
+        con.commit()
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        for step in steps:
+            con.execute(step)
+        if "commons_assignments" in tables:          # what was installed: its area was called category
+            for r in con.execute("SELECT assignment_id, spec FROM commons_assignments").fetchall():
+                spec = json.loads(r[1] or "{}")
+                if "category" in spec:
+                    spec["area"] = spec.pop("category")
+                    con.execute("UPDATE commons_assignments SET spec = ? WHERE assignment_id = ?",
+                                (json.dumps(spec), r[0]))
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
 
 
 def meta(con, key, value=None):
@@ -86,7 +123,7 @@ def meta(con, key, value=None):
 
 def enabled(con):
     ensure(con)
-    return con.execute("SELECT 1 FROM commons_skills LIMIT 1").fetchone() is not None
+    return con.execute("SELECT 1 FROM commons_tasks LIMIT 1").fetchone() is not None
 
 
 # ---------- talking to the server ----------
@@ -95,10 +132,14 @@ class ServerError(Exception):
     pass
 
 
+class Clash(ServerError):
+    """A skill of the person's own already has the task's name in a skills folder: the plugin never writes over it."""
+
+
 def call(con, path, body=None, timeout=TIMEOUT):
-    url, token = os.environ.get("COMMONPLACE_COMMONS_URL") or meta(con, "url"), meta(con, "token")
+    url, token = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url"), meta(con, "token")
     if not url:
-        raise ServerError("not connected: run `commonplace commons login <server address>`")
+        raise ServerError("not connected: run `musain commons login <server address>`")
     req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
     try:
@@ -109,6 +150,8 @@ def call(con, path, body=None, timeout=TIMEOUT):
             reason = json.loads(e.read().decode()).get("error")
         except Exception:
             reason = None
+        if e.code == 401:
+            raise ServerError(f"this computer's sign-in expired or was revoked: run `musain commons login {url}`")
         raise ServerError(reason or f"the server answered {e.code}")
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise ServerError(f"the server could not be reached ({e})")
@@ -146,12 +189,10 @@ def login(con, url, out=None, open_browser=True, sleep=None, label=None):
     import webbrowser
     out = out or sys.stdout
     sleep = sleep or time.sleep
-    url = url.rstrip("/")
-    if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-        raise ServerError("the address must start with https://")
+    url = safe_url(url)
     start = _post(url, "/api/device/start", {"label": label or f"{platform.node() or 'computer'}"[:60]})
     verify = start["verify_url"] if start["verify_url"].startswith("http") else url + start["verify_url"]
-    print(f"Open {verify}\nand check that it shows the code {start['user_code']}. Waiting for you to confirm...",
+    print(f"Open {verify}\nand type the code {start['user_code']}. Waiting for you to confirm...",
           file=out, flush=True)
     if open_browser:
         try:
@@ -171,15 +212,25 @@ def login(con, url, out=None, open_browser=True, sleep=None, label=None):
     raise ServerError("no confirmation within 10 minutes; run the login command again")
 
 
+def safe_url(url):
+    """The token travels with every request: only https, or plain http to this computer for tests."""
+    url = (url or "").rstrip("/")
+    u = urllib.parse.urlparse(url)
+    if not (u.scheme == "https" and u.hostname or u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")):
+        raise ServerError("the address must start with https://")
+    return url
+
+
 def join(con, url, token):
     ensure(con)
+    url = safe_url(url)
     meta(con, "url", url)
     meta(con, "token", token)
     con.commit()
     return pseudonym(con)
 
 
-# ---------- installed skills and their current version ----------
+# ---------- installed tasks and their current skill ----------
 
 FRONT_RX = re.compile(r"\A---\n.*?\n---\n", re.S)
 SKILL_NAME_RX = re.compile(r"[a-z0-9][a-z0-9-]{1,59}")
@@ -192,9 +243,9 @@ TOOL_HOMES = {"claude_code": ".claude", "codex_cli": ".codex", "cursor": ".curso
 
 
 def skill_dirs(home=None):
-    """The skills folders to write an installed skill into, for the tools present on this computer.
-    COMMONPLACE_SKILL_DIRS (folders separated by the path separator) replaces the choice."""
-    given = os.environ.get("COMMONPLACE_SKILL_DIRS")
+    """The skills folders to write an installed task into, for the tools present on this computer.
+    MUSAIN_SKILL_DIRS (folders separated by the path separator) replaces the choice."""
+    given = os.environ.get("MUSAIN_SKILL_DIRS")
     if given:
         return [Path(p).expanduser() for p in given.split(os.pathsep) if p]
     home = Path(home or Path.home())
@@ -215,18 +266,29 @@ def folders_of(sk):
         return [Path(raw)] if raw else []
 
 
-MANIFEST = ".commonplace-files"     # in each installed folder: the files the plugin wrote there, to remove later
+MANIFEST = ".musain-files"     # in each installed folder: the files the plugin wrote there, to remove later
+OLD_MANIFEST = ".commonplace-files"   # the same, written before the project was renamed
 
 
-def write_skill(con, name):
-    """Write the current version of an installed item into its folder (one per tool's skills folder): the main
-    text as SKILL.md, under a header the plugin owns, and the version's other files beside it. Files of an
-    earlier version that this one no longer has are removed. -> the first folder.
+def _renamed(folder):
+    """A folder installed under the old name: give its list of written files the new name."""
+    try:
+        old, new = Path(folder) / OLD_MANIFEST, Path(folder) / MANIFEST
+        if old.exists() and not new.exists():
+            old.rename(new)
+    except OSError:
+        pass
 
-    The header holds only the name and the description, both written by the plugin. The version's list of
+
+def write_task(con, name):
+    """Write the current skill of an installed item into its folder (one per tool's skills folder): the main
+    text as SKILL.md, under a header the plugin owns, and the skill's other files beside it. Files of an
+    earlier skill that this one no longer has are removed. -> the first folder.
+
+    The header holds only the name and the description, both written by the plugin. The skill's list of
     tools is NOT written as allowed-tools: that line lets the assistant use those tools without asking the
-    person, and the list comes from whoever wrote the version. The assistant asks as usual."""
-    sk = con.execute("SELECT * FROM commons_skills WHERE name = ?", (name,)).fetchone()
+    person, and the list comes from whoever wrote the skill. The assistant asks as usual."""
+    sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     a = current(con, name)
     if not sk or not a or not SKILL_NAME_RX.fullmatch(name):
         return None
@@ -262,6 +324,7 @@ def remove_written(folder, keep=()):
     """Remove the files the plugin wrote in this folder (those listed in its manifest), except keep, and the
     folders they leave empty. Files the person added themselves stay."""
     try:
+        _renamed(folder)
         written = json.loads((folder / MANIFEST).read_text())
     except (OSError, ValueError):
         written = []
@@ -291,47 +354,47 @@ def last_model(con):
 
 def current(con, name, at=None):
     t = (db.now() if at is None else at) + CLOCK_SLACK
-    return con.execute("SELECT * FROM commons_assignments WHERE skill = ? AND start <= ? ORDER BY assignment_id DESC"
+    return con.execute("SELECT * FROM commons_assignments WHERE task = ? AND start <= ? ORDER BY assignment_id DESC"
                        " LIMIT 1", (name, t)).fetchone()
 
 
 def refresh(con, name, at=None):
-    """Ask the server for this period's version when the stored one has ended. Without a network the
-    stored version stays. -> the assignment row, or None when there never was one."""
+    """Ask the server for this period's skill when the stored one has ended. Without a network the
+    stored skill stays. -> the assignment row, or None when there never was one."""
     ensure(con)
     t = db.now() if at is None else at
     cur = current(con, name, t)
     if cur and cur["end"] > t:
         return cur
-    sk = con.execute("SELECT * FROM commons_skills WHERE name = ?", (name,)).fetchone()
+    sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     if sk is None:
         return cur
     try:
-        a = call(con, "/api/assign", {"pseudonym": pseudonym(con, sk["community"]), "skill": name,
+        a = call(con, "/api/assign", {"pseudonym": pseudonym(con, sk["community"]), "task": name,
                                       "model_group": model_group(last_model(con))})
     except ServerError:
         return cur
     spec = {"metrics": a["metrics"], "primary": a["primary"], "corrections": a["corrections"], "tools": a["tools"],
-            "category": a["category"], "metric_defs": a.get("metric_defs") or [],
+            "area": a["area"], "metric_defs": a.get("metric_defs") or [],
             "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {}}   # what is installed, beside text
-    changed = bool(cur) and cur["version"] != a["version"]
+    changed = bool(cur) and cur["skill"] != a["skill"]
     if cur and is_accepted(con, name, json.loads(cur["spec"])) and not is_accepted(con, name, spec):
         con.execute("INSERT INTO commons_notices (text) VALUES (?)",
-                    (f"The task of the skill {name} changed what it counts. Nothing is counted for it until you "
-                     f"read the new list and accept it: `commonplace commons accept {name}`.",))
+                    (f"The area of the task {name} changed what it counts. Nothing is counted for it until you "
+                     f"read the new list and accept it: `musain commons accept {name}`.",))
     con.execute("INSERT OR REPLACE INTO commons_assignments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (a["assignment_id"], name, a["version"], a["chance"], a["start"], a["end"], a["text"], a["note"],
-                 json.dumps(spec), cur["version"] if cur else None, 0 if changed else 1))
+                (a["assignment_id"], name, a["skill"], a["chance"], a["start"], a["end"], a["text"], a["note"],
+                 json.dumps(spec), cur["skill"] if cur else None, 0 if changed else 1))
     con.commit()
-    write_skill(con, name)
+    write_task(con, name)
     return current(con, name, t)
 
 
-# ---------- what a task counts, accepted by the member before anything is counted ----------
-# A task's metrics are chosen by its designers (any community admin) and are computed on the member's own
+# ---------- what an area counts, accepted by the member before anything is counted ----------
+# An area's metrics are chosen by its designers (any community admin) and are computed on the member's own
 # conversations, commands and file names. Only numbers leave the computer, but a well-chosen phrase turns a
-# number into an answer ("did this person write X?"). So nothing is counted for a skill until the member has
-# read what its task counts and accepted it here, and a change to that list stops the counting until they
+# number into an answer ("did this person write X?"). So nothing is counted for a task until the member has
+# read what its area counts and accepted it here, and a change to that list stops the counting until they
 # accept again.
 
 def counting_hash(spec):
@@ -341,12 +404,12 @@ def counting_hash(spec):
 
 
 def is_accepted(con, name, spec):
-    return con.execute("SELECT 1 FROM commons_accepted WHERE skill = ? AND spec_hash = ?",
+    return con.execute("SELECT 1 FROM commons_accepted WHERE task = ? AND spec_hash = ?",
                        (name, counting_hash(spec))).fetchone() is not None
 
 
 def counted(con, name):
-    """Lines saying, in plain words, what the task of this installed skill counts. None if not installed."""
+    """Lines saying, in plain words, what the area of this installed task counts. None if not installed."""
     from . import metricspec
     a = current(con, name)
     if a is None:
@@ -365,39 +428,46 @@ def counted(con, name):
 def accept(con, name):
     a = current(con, name)
     if a is None:
-        raise ServerError(f"the skill {name} is not installed here")
+        raise ServerError(f"the task {name} is not installed here")
     con.execute("INSERT OR IGNORE INTO commons_accepted VALUES (?,?,?)",
                 (name, counting_hash(json.loads(a["spec"])), db.now()))
     con.commit()
 
 
 def install(con, name, skills_dir=None, accept_counting=True):
-    """Install a skill from the commons: fetch the version the server drew and write it as SKILL.md.
-    accept_counting: the person has read what the task counts (see counted) and agreed."""
+    """Install a task from the commons: fetch the skill the server drew and write it as SKILL.md.
+    accept_counting: the person has read what the area counts (see counted) and agreed."""
     ensure(con)
-    listed = {s["name"]: s for s in call(con, "/api/skills")["skills"]}
+    listed = {s["name"]: s for s in call(con, "/api/tasks")["tasks"]}
     if name not in listed:
-        raise ServerError(f"no skill named {name} that you can see")
+        raise ServerError(f"no task named {name} that you can see")
     s = listed[name]
     community = s["label"].split(":", 1)[1] if s["label"].startswith("community:") else PUBLIC
     folders = [Path(skills_dir) / name] if skills_dir else [d / name for d in skill_dirs()]
-    description = " ".join((s.get("description") or f"Use for {s['category']}.").split())
-    con.execute("INSERT OR REPLACE INTO commons_skills VALUES (?,?,?,?,?,?)",
-                (name, community, s["category"], json.dumps([str(f) for f in folders]), db.now(), description))
+    for folder in folders:
+        _renamed(folder)
+        if (folder / kinds.MAIN).exists() and not (folder / MANIFEST).exists():
+            raise Clash(f"you already have a skill named {name} in {folder}, which the plugin did not write. "
+                        f"It was left as it is and {name} was not installed. Rename your folder (and the name: line "
+                        f"of its SKILL.md) to install both")
+    description = " ".join((s.get("description") or f"Use for {s['area']}.").split())
+    con.execute("INSERT OR REPLACE INTO commons_tasks VALUES (?,?,?,?,?,?)",
+                (name, community, s["area"], json.dumps([str(f) for f in folders]), db.now(), description))
     con.commit()
     if refresh(con, name) is None:
-        con.execute("DELETE FROM commons_skills WHERE name = ?", (name,))
+        con.execute("DELETE FROM commons_tasks WHERE name = ?", (name,))
         con.commit()
-        raise ServerError("the server gave no version for this skill")
-    write_skill(con, name)
+        raise ServerError("the server gave no skill for this task")
+    write_task(con, name)
     if accept_counting:
         accept(con, name)
+    tell_list(con, name, True)
     return folders[0] if len(folders) == 1 else folders
 
 
 def read_folder(folder):
     """A folder on this computer as an item to publish: its SKILL.md (front matter gives the name and the
-    description) and every other text file under it. -> dict for /api/upload, without task, kind or label."""
+    description) and every other text file under it. -> dict for /api/upload, without area, kind or label."""
     folder = Path(folder).expanduser()
     main = folder / kinds.MAIN
     if not main.is_file():
@@ -418,56 +488,58 @@ def read_folder(folder):
         except UnicodeDecodeError:
             raise ServerError(f"{rel} is not a text file; only text files can be published for now")
     return {"name": fields.get("name") or folder.name, "description": fields.get("description", ""),
-            "text": FRONT_RX.sub("", text).strip(), "files": files}
+            "language": fields.get("language") or None, "text": FRONT_RX.sub("", text).strip(), "files": files}
 
 
-def publish(con, folder, task=None, kind=None, community=None, note=""):
-    """Publish a folder as a new item (task given) or as a new version of the item with its name."""
+def publish(con, folder, area=None, kind=None, community=None, note="", language=None, anonymous=False):
+    """Publish a folder as a new task (area given) or as a new skill of the task with its name. A new task
+    needs its language: --language, or `language:` in the SKILL.md front matter (an ISO 639-1 code).
+    anonymous: the site shows "a member" in place of your name as this skill's author."""
     item = read_folder(folder)
-    body = dict(item, note=note, pack=task, kind=kind,
-                label=f"community:{community}" if community else (PUBLIC if task else None))
+    body = dict(item, note=note, area=area, kind=kind, language=language or item.pop("language", None),
+                label=f"community:{community}" if community else (PUBLIC if area else None), anonymous=anonymous)
     return call(con, "/api/upload", body, timeout=20)
 
 
 def install_collection(con, name, accept_counting=True):
-    """Install every skill of a collection, and remember it so skills added later arrive too. -> the new ones."""
+    """Install every task of a collection, and remember it so tasks added later arrive too. -> the new ones."""
     ensure(con)
     got = call(con, f"/api/collection/{name}")
-    have = {r["name"] for r in con.execute("SELECT name FROM commons_skills")}
+    have = {r["name"] for r in con.execute("SELECT name FROM commons_tasks")}
     new = []
-    for skill in got["skills"]:
-        if skill not in have:
-            install(con, skill, accept_counting=accept_counting)
-            new.append(skill)
-    con.execute("INSERT OR REPLACE INTO commons_collections VALUES (?,?,?)", (name, json.dumps(got["skills"]), db.now()))
+    for task in got["tasks"]:
+        if task not in have:
+            install(con, task, accept_counting=accept_counting)
+            new.append(task)
+    con.execute("INSERT OR REPLACE INTO commons_collections VALUES (?,?,?)", (name, json.dumps(got["tasks"]), db.now()))
     con.commit()
     return new
 
 
 def sync_collections(con, every=86400):
-    """At a session start, at most once a day: install the skills added to the collections installed here."""
+    """At a session start, at most once a day: install the tasks added to the collections installed here."""
     for c in con.execute("SELECT * FROM commons_collections WHERE synced < ?", (db.now() - every,)).fetchall():
         try:
-            for skill in install_collection(con, c["name"], accept_counting=False):
+            for task in install_collection(con, c["name"], accept_counting=False):
                 con.execute("INSERT INTO commons_notices (text) VALUES (?)",
-                            (f"The collection {c['name']} has a new skill, now installed: {skill}. Nothing is "
-                             f"counted for it until you run `commonplace commons accept {skill}`.",))
+                            (f"The collection {c['name']} has a new task, now installed: {task}. Nothing is "
+                             f"counted for it until you run `musain commons accept {task}`.",))
             con.commit()
         except ServerError:
             pass
 
 
 def uninstall_collection(con, name):
-    """Remove the collection, and its skills that no other installed collection holds."""
+    """Remove the collection, and its tasks that no other installed collection holds."""
     ensure(con)
-    row = con.execute("SELECT skills FROM commons_collections WHERE name = ?", (name,)).fetchone()
+    row = con.execute("SELECT tasks FROM commons_collections WHERE name = ?", (name,)).fetchone()
     if not row:
         raise ServerError(f"the collection {name} is not installed here")
     con.execute("DELETE FROM commons_collections WHERE name = ?", (name,))
     kept = set()
-    for other in con.execute("SELECT skills FROM commons_collections").fetchall():
-        kept |= set(json.loads(other["skills"]))
-    gone = [s for s in json.loads(row["skills"]) if s not in kept]
+    for other in con.execute("SELECT tasks FROM commons_collections").fetchall():
+        kept |= set(json.loads(other["tasks"]))
+    gone = [s for s in json.loads(row["tasks"]) if s not in kept]
     for s in gone:
         uninstall(con, s)
     con.commit()
@@ -476,7 +548,7 @@ def uninstall_collection(con, name):
 
 def uninstall(con, name):
     ensure(con)
-    row = con.execute("SELECT folder FROM commons_skills WHERE name = ?", (name,)).fetchone()
+    row = con.execute("SELECT folder FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     for folder in folders_of(row) if row else []:
         remove_written(folder)
         for leftover in (kinds.MAIN, MANIFEST):
@@ -486,31 +558,89 @@ def uninstall(con, name):
             folder.rmdir()                # only when nothing else is left in it
         except OSError:
             pass
-    con.execute("DELETE FROM commons_skills WHERE name = ?", (name,))
+    con.execute("DELETE FROM commons_tasks WHERE name = ?", (name,))
     con.commit()
+    tell_list(con, name, False)
+
+
+def tell_list(con, name, on):
+    """Keep the member's list on the site in step with this computer, so the site shows what is installed.
+    Best effort: offline, the next sync_list puts it right."""
+    if on:
+        con.execute("INSERT OR IGNORE INTO commons_list (name) VALUES (?)", (name,))
+    else:
+        con.execute("DELETE FROM commons_list WHERE name = ?", (name,))
+    con.commit()
+    try:
+        call(con, "/api/my-list", {"task": name, "on": on})
+    except ServerError:
+        pass
+
+
+def sync_list(con, every=60):
+    """At a session start: install what the member added on the site, remove what they took off it.
+    Only items this computer once saw on the list are removed, so a task installed here while offline stays
+    (and is added to the list). -> the notices it wrote."""
+    ensure(con)
+    if not meta(con, "token") or not (os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")):
+        return []
+    last = float(meta(con, "list_synced") or 0)
+    if db.now() - last < every:
+        return []
+    try:
+        wanted = set(call(con, "/api/my-list")["tasks"])
+    except ServerError:
+        return []
+    meta(con, "list_synced", str(db.now()))
+    seen = {r["name"] for r in con.execute("SELECT name FROM commons_list")}
+    here = {r["name"] for r in con.execute("SELECT name FROM commons_tasks")}
+    notices = []
+    for name in sorted(here - wanted - seen):           # installed here, never on the list: put it there
+        tell_list(con, name, True)
+        wanted.add(name)
+    for name in sorted((seen - wanted) & here):
+        uninstall(con, name)
+        notices.append(f"Removed {name}, as you asked on the commons site.")
+    for name in sorted(wanted - here):
+        try:
+            install(con, name, accept_counting=True)
+            notices.append(f"Added {name}, as you asked on the commons site. Read it with "
+                           f"`musain commons use {name}`.")
+        except Clash as clash:
+            if not meta(con, f"clash:{name}"):              # say it once, not at every session start
+                meta(con, f"clash:{name}", "1")
+                notices.append(f"Not added: {clash}.")
+        except ServerError:
+            continue
+    con.execute("DELETE FROM commons_list")
+    con.executemany("INSERT OR IGNORE INTO commons_list (name) VALUES (?)", [(n,) for n in wanted])
+    for text in notices:
+        con.execute("INSERT INTO commons_notices (text) VALUES (?)", (text,))
+    con.commit()
+    return notices
 
 
 def use(con, name, out=None):
-    """Print the version this user has now (for a person to read; the assistant reads SKILL.md)."""
+    """Print the skill this user has now (for a person to read; the assistant reads SKILL.md)."""
     out = out or sys.stdout
     a = refresh(con, name)
     if a is None:
-        print("No version of this skill is stored on this computer.", file=out)
+        print("No skill of this task is stored on this computer.", file=out)
         return 1
     print(a["text"], file=out)
     return 0
 
 
 def notices(con):
-    """One line per installed skill whose version changed since the user was last told."""
+    """One line per installed task whose skill changed since the user was last told."""
     ensure(con)
     out = [r["text"] for r in con.execute("SELECT text FROM commons_notices ORDER BY id").fetchall()]
     con.execute("DELETE FROM commons_notices")
     for a in con.execute("SELECT * FROM commons_assignments WHERE noticed = 0").fetchall():
         what = f": {a['note']}" if a["note"] else ""
-        out.append(f"The skill {a['skill']} changed to version {a['version'][:6]} for the coming week{what}. "
-                   f"Read it with `commonplace commons use {a['skill']}`; remove it with "
-                   f"`commonplace commons uninstall {a['skill']}`.")
+        out.append(f"The task {a['task']} changed to skill {a['skill'][:6]} for the coming week{what}. "
+                   f"Read it with `musain commons use {a['task']}`; remove it with "
+                   f"`musain commons uninstall {a['task']}`.")
         con.execute("UPDATE commons_assignments SET noticed = 1 WHERE assignment_id = ?", (a["assignment_id"],))
     con.commit()
     return out
@@ -519,14 +649,17 @@ def notices(con):
 # ---------- the full session log (this computer only) ----------
 
 def on_record(con, record):
-    """Called by the core for every record. Does nothing until a commons skill is installed."""
+    """Called by the core for every record. Does nothing until a commons task is installed, except that a
+    computer connected to a commons syncs the member's list (what they added or removed on the site)."""
+    if record["kind"] == "session_start":
+        sync_list(con)
     if not enabled(con):
         return
     kind, sid = record["kind"], record.get("session")
     keep = None
     if kind == "session_start":
         keep = {"tool": record["tool"], "source": record.get("source")}
-        for s in con.execute("SELECT name FROM commons_skills").fetchall():
+        for s in con.execute("SELECT name FROM commons_tasks").fetchall():
             refresh(con, s["name"])
         sync_collections(con)
     elif kind == "prompt":
@@ -553,6 +686,9 @@ def on_record(con, record):
             con.execute("INSERT INTO session_log (ts, session, kind, data) VALUES (?,?,?,?)",
                         (record["ts"], sid, "model", json.dumps({"model": record["model"]})))
     con.commit()
+    if kind == "session_end":
+        con.execute("DELETE FROM session_log WHERE ts < ?", (db.now() - LOG_DAYS * 86400,))
+        con.commit()
     if kind in ("session_start", "session_end"):
         build_reports(con)
         if db.setting(con, "auto_send_reports"):
@@ -569,16 +705,16 @@ def log(con, session):
 # ---------- metrics and reports ----------
 
 def core_metrics(events, since):
-    """Metrics any category can ask for, counted after the skill was first in use in the session."""
+    """Metrics any area can ask for, counted after the task was first in use in the session."""
     after = [e for e in events if e["ts"] >= since]
     return {"prompts_after": sum(e["kind"] == "prompt" for e in after),
             "turns_after": sum(e["kind"] == "turn_end" for e in after),
             "shell_errors_after": sum(e["kind"] == "shell" and e.get("exit_code") not in (0, None) for e in after)}
 
 
-def session_metrics(con, session, since, category, packs, defs=None, corrections=None):
-    """Core metrics, the task's designed metrics (metricspec), and those of installed packs: a pack's
-    metrics.py may define session_metrics(con, events, since, category) -> {name: number}."""
+def session_metrics(con, session, since, area, packs, defs=None, corrections=None):
+    """Core metrics, the area's designed metrics (metricspec), and those of installed packs: a pack's
+    metrics.py may define session_metrics(con, events, since, area) -> {name: number}."""
     events = log(con, session)
     out = core_metrics(events, since)
     if defs:
@@ -591,17 +727,17 @@ def session_metrics(con, session, since, category, packs, defs=None, corrections
         fn = p.fn("session_metrics")
         if fn:
             try:
-                out.update(fn(con, events, since, category) or {})
+                out.update(fn(con, events, since, area) or {})
             except Exception as exc:
                 db.log(con, "pack_error", session, pack=p.name, where="session_metrics", error=repr(exc)[:300])
     return out
 
 
 def sessions_in_scope(con, since_ts):
-    """(session, skill, assignment row, loaded, ts): every session started while a commons skill was
+    """(session, task, assignment row, loaded, ts): every session started while a commons task was
     installed, whether or not the assistant loaded the skill (so the share of sessions that load it can
-    be reported). ts is when the skill was loaded, or the start of the session."""
-    installed = {r["name"]: r["ts"] for r in con.execute("SELECT name, ts FROM commons_skills")}
+    be reported). ts is when the task was loaded, or the start of the session."""
+    installed = {r["name"]: r["ts"] for r in con.execute("SELECT name, ts FROM commons_tasks")}
     loads = {}
     for r in con.execute("SELECT * FROM session_log WHERE kind = 'skill' AND ts >= ? ORDER BY id", (since_ts,)):
         name = (json.loads(r["data"]).get("skill") or "").rpartition(":")[2]
@@ -619,14 +755,14 @@ def sessions_in_scope(con, since_ts):
 
 
 def build_reports(con, packs=None, days=REBUILD_DAYS):
-    """Build or rebuild the report of each recent session and skill. Only the fixed fields are written."""
+    """Build or rebuild the report of each recent session and task. Only the fixed fields are written."""
     ensure(con)
     if packs is None:
         from . import packs as packs_mod
         packs = packs_mod.active()
     built = []
     for session, name, a, loaded, first in sessions_in_scope(con, db.now() - days * 86400):
-        sk = con.execute("SELECT * FROM commons_skills WHERE name = ?", (name,)).fetchone()
+        sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
         who = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?",
                           (sk["community"] if sk else PUBLIC,)).fetchone()
         if not sk or not who:
@@ -634,19 +770,29 @@ def build_reports(con, packs=None, days=REBUILD_DAYS):
         spec = json.loads(a["spec"])
         if not is_accepted(con, name, spec):
             continue                                     # nothing is counted before the member accepts
+        report_id = hashlib.sha256(f"{who['pseudonym']}\0{session}\0{name}".encode()).hexdigest()[:32]
+        corr = con.execute("SELECT counts FROM commons_corrections WHERE session = ? AND task = ?",
+                           (session, name)).fetchone()
+        last_id = con.execute("SELECT MAX(id) FROM session_log WHERE session = ?", (session,)).fetchone()[0]
+        source = hashlib.sha256(json.dumps([last_id, a["assignment_id"], a["skill"], a["spec"], loaded, first,
+                                            corr["counts"] if corr else None, sorted(p.name for p in packs)],
+                                           default=str).encode()).hexdigest()
+        same = con.execute("SELECT r.body FROM commons_built b JOIN commons_reports r USING (report_id)"
+                           " WHERE b.report_id = ? AND b.source = ?", (report_id, source)).fetchone()
+        if same:                                         # nothing it depends on changed since it was built
+            built.append(json.loads(same["body"]))
+            continue
         events = log(con, session)
         models = [e["model"] for e in events if e["kind"] == "model"]
         tools = [e["tool"] for e in events if e["kind"] == "session_start"]
         start = events[0]["ts"] if events else first
-        corr = con.execute("SELECT counts FROM commons_corrections WHERE session = ? AND skill = ?",
-                           (session, name)).fetchone()
-        measured = session_metrics(con, session, first, spec["category"], packs, spec.get("metric_defs"),
+        measured = session_metrics(con, session, first, spec["area"], packs, spec.get("metric_defs"),
                                    json.loads(corr["counts"]) if corr else None)
         allowed = {c["id"] for c in spec["corrections"]} | {"other"}
         body = {
             "format": FORMAT,
-            "report_id": hashlib.sha256(f"{who['pseudonym']}\0{session}\0{name}".encode()).hexdigest()[:32],
-            "pseudonym": who["pseudonym"], "skill": name, "version": a["version"],
+            "report_id": report_id,
+            "pseudonym": who["pseudonym"], "task": name, "skill": a["skill"],
             "assignment_id": a["assignment_id"],
             "day": datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%Y-%m-%d"),
             "tool": tools[0] if tools else "unknown", "model": models[-1] if models else "",
@@ -658,10 +804,11 @@ def build_reports(con, packs=None, days=REBUILD_DAYS):
         old = con.execute("SELECT * FROM commons_reports WHERE report_id = ?", (body["report_id"],)).fetchone()
         text = json.dumps(body)
         if old is None:
-            con.execute("INSERT INTO commons_reports (report_id, session, skill, body) VALUES (?,?,?,?)",
+            con.execute("INSERT INTO commons_reports (report_id, session, task, body) VALUES (?,?,?,?)",
                         (body["report_id"], session, name, text))
         elif old["body"] != text:
             con.execute("UPDATE commons_reports SET body = ? WHERE report_id = ?", (text, body["report_id"]))
+        con.execute("INSERT OR REPLACE INTO commons_built VALUES (?, ?)", (report_id, source))
         built.append(body)
     con.commit()
     return built
@@ -721,13 +868,21 @@ def sort_prompt(events, since, kinds, max_chars=60000):
 
 
 def _run_model(prompt):
-    """Run the sorting prompt with the user's own assistant. COMMONPLACE_SORT_CMD replaces the command
+    """Run the sorting prompt with the user's own assistant. MUSAIN_SORT_CMD replaces the command
     (the prompt is appended as the last argument), for example a local model."""
-    cmd = os.environ.get("COMMONPLACE_SORT_CMD")
-    argv = (cmd.split() if cmd else ["claude", "-p", "--model", "haiku"]) + [prompt]
-    env = {**os.environ, "COMMONPLACE_OFF": "1"}      # this call must not be logged as a session
-    return subprocess.run(argv, capture_output=True, text=True, timeout=300, check=True,
+    cmd = os.environ.get("MUSAIN_SORT_CMD")
+    env = {**os.environ, "MUSAIN_OFF": "1"}      # this call must not be logged as a session
+    if cmd:
+        return subprocess.run(cmd.split() + [prompt], capture_output=True, text=True, timeout=300, check=True,
+                              cwd=tempfile.gettempdir(), env=env).stdout
+    # The conversation is text anyone could have written into it: the sorter gets no tools and no MCP servers,
+    # so words in it cannot make it run commands or change files. The prompt goes on standard input.
+    argv = ["claude", "-p", "--model", "haiku", "--strict-mcp-config", "--disallowedTools", SORT_DENIED]
+    return subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=300, check=True,
                           cwd=tempfile.gettempdir(), env=env).stdout
+
+
+SORT_DENIED = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill"
 
 
 def parse_sorted(text, kinds):
@@ -745,8 +900,8 @@ def parse_sorted(text, kinds):
 
 
 def sort_session(con, session, runner=_run_model):
-    """Sort the corrections of one session for each commons skill in use in it. The quotes stay here;
-    the report carries only one count per kind. -> {skill: counts}"""
+    """Sort the corrections of one session for each commons task in use in it. The quotes stay here;
+    the report carries only one count per kind. -> {task: counts}"""
     ensure(con)
     done = {}
     for sess, name, a, _, first in sessions_in_scope(con, 0):  # _ = loaded
@@ -777,7 +932,7 @@ def sort_in_background(session):
 # ---------- traces, for a company's own server only ----------
 
 def build_trace(con, session, name, a, first, packs=None):
-    """The trace of one session and skill: the request, the answers the user refused with the objection,
+    """The trace of one session and task: the request, the answers the user refused with the objection,
     and the answer the user kept. An answer counts as refused when the user's next message pushes back
     (a pack may define pushed_back(text) -> bool; otherwise no answer is counted as refused)."""
     pushed = None
@@ -794,11 +949,11 @@ def build_trace(con, session, name, a, first, packs=None):
             answers[-1][1] = e["text"]
     if request is None or not answers:
         return None
-    who = con.execute("SELECT p.pseudonym FROM commons_skills s JOIN commons_pseudonyms p ON p.community = s.community"
+    who = con.execute("SELECT p.pseudonym FROM commons_tasks s JOIN commons_pseudonyms p ON p.community = s.community"
                       " WHERE s.name = ?", (name,)).fetchone()
     kept = answers[-1][0] if answers[-1][1] is None else None
     return {"trace_id": hashlib.sha256(f"{who['pseudonym']}\0{session}\0{name}\0trace".encode()).hexdigest()[:32],
-            "pseudonym": who["pseudonym"], "skill": name, "version": a["version"], "ts": first, "request": request,
+            "pseudonym": who["pseudonym"], "task": name, "skill": a["skill"], "ts": first, "request": request,
             "kept": kept, "refused": [{"answer": t, "objection": o} for t, o in answers if o is not None]}
 
 
@@ -825,35 +980,35 @@ def send_traces(con, packs=None, days=REBUILD_DAYS):
 
 # ---------- command line ----------
 
-USAGE = """commonplace commons <command>
+USAGE = """musain commons <command>
 
 login <url>            connect this computer to a commons server (confirm in your browser)
 join <url> <token>     connect with a token made on the website (My page)
-install <skill>        install a skill from the commons (its versions are served by the server, one per week);
-                       shows what its task counts and asks you to accept (--yes accepts without asking)
-accept <skill>         show what the skill's task counts now, and accept it
-install --collection <name>     install every skill of a collection; skills added to it later arrive too
-publish <folder> [--task T] [--kind K] [--community C] [--note N]
-                       share a folder (its SKILL.md and the files beside it): a new item when --task is given,
-                       else a new version of the item with the folder's name. Kinds: skill, standard, examples,
-                       check
-uninstall <skill>      (or --collection <name>)
-search <words>         find skills by name, tags, description or text
+install <task>         install a task from the commons (its skills are served by the server, one per week);
+                       shows what its area counts and asks you to accept (--yes accepts without asking)
+accept <task>          show what the task's area counts now, and accept it
+install --collection <name>     install every task of a collection; tasks added to it later arrive too
+publish <folder> [--area A] [--language L] [--kind K] [--community C] [--note N] [--anonymous]
+                       share a folder (its SKILL.md and the files beside it): a new task when --area is given,
+                       else a new skill for the task with the folder's name. Kinds: skill, standard, examples,
+                       check. A new task needs its language (en, fr, ...): --language, or language: in SKILL.md
+uninstall <task>       (or --collection <name>)
+search <words>         find tasks by name, tags, description or text
 collections            the collections you can see
-list                   skills you can see on the server
-status                 installed skills, the version you have now and until when
-use <skill>            print the version you have now
+list                   tasks you can see on the server
+status                 installed tasks, the skill you have now and until when
+use <task>             print the skill you have now
 preview                print exactly what would be sent
 send                   send the pending reports
 traces                 send full traces to your organisation's own server (off unless you turned it on)
-sort [--session ID]    sort the corrections of a session into the category's list (uses your assistant)
+sort [--session ID]    sort the corrections of a session into the area's list (uses your assistant)
 corrections            what was counted, with your own words (never sent)
 delete                 remove everything you sent from the server
 """
 
 
 def ask_to_count(name, lines, out, yes=False, ask=None):
-    """Show what the task counts in the member's sessions; True if they accept."""
+    """Show what the area counts in the member's sessions; True if they accept."""
     print(f"While {name} is installed, the plugin counts in your sessions, on this computer:", file=out)
     for line in lines or ["- nothing"]:
         print(line, file=out)
@@ -861,11 +1016,11 @@ def ask_to_count(name, lines, out, yes=False, ask=None):
     if yes:
         return True
     if ask is None and not sys.stdin.isatty():
-        print(f"Not accepted yet: nothing is counted until you run `commonplace commons accept {name}`.", file=out)
+        print(f"Not accepted yet: nothing is counted until you run `musain commons accept {name}`.", file=out)
         return False
     answer = (ask or input)("Accept? [y/N] ").strip().lower()
     if answer not in ("y", "yes"):
-        print(f"Not accepted: nothing is counted. Accept later with `commonplace commons accept {name}`.", file=out)
+        print(f"Not accepted: nothing is counted. Accept later with `musain commons accept {name}`.", file=out)
         return False
     return True
 
@@ -877,47 +1032,49 @@ def cli(con, argv, out=None):
     try:
         if cmd == "login" and len(rest) == 1:
             name = login(con, rest[0], out)
-            print(f"Connected as {name}. Next: commonplace commons list, then commonplace commons install <skill>.",
+            print(f"Connected as {name}. Next: musain commons list, then musain commons install <task>.",
                   file=out)
         elif cmd == "join" and len(rest) == 2:
             print(f"Connected. Your pseudonym on the public commons is {join(con, rest[0], rest[1])}.", file=out)
         elif cmd == "accept" and len(rest) == 1:
             lines = counted(con, rest[0])
             if lines is None:
-                print(f"The skill {rest[0]} is not installed here.", file=out)
+                print(f"The task {rest[0]} is not installed here.", file=out)
                 return 1
             if ask_to_count(rest[0], lines, out, yes=False):
                 accept(con, rest[0])
-                print("Accepted. Reports for this skill are built from your next session.", file=out)
+                print("Accepted. Reports for this task are built from your next session.", file=out)
         elif cmd == "install" and rest and rest[0] == "--collection" and len(rest) in (2, 3):
             new = install_collection(con, rest[1], accept_counting=False)
-            for skill in new:
-                if ask_to_count(skill, counted(con, skill), out, yes="--yes" in rest):
-                    accept(con, skill)
-            print(f"Installed the collection {rest[1]}: " + (", ".join(new) if new else "nothing new") + ". Skills "
+            for task in new:
+                if ask_to_count(task, counted(con, task), out, yes="--yes" in rest):
+                    accept(con, task)
+            print(f"Installed the collection {rest[1]}: " + (", ".join(new) if new else "nothing new") + ". Tasks "
                   "added to it later are installed at the start of a session, once a day.", file=out)
         elif cmd == "uninstall" and len(rest) == 2 and rest[0] == "--collection":
             gone = uninstall_collection(con, rest[1])
             print(f"Removed the collection {rest[1]}" + (f" and {', '.join(gone)}." if gone else "."), file=out)
         elif cmd == "search" and rest:
             q = urllib.parse.quote(" ".join(rest))
-            for s in call(con, f"/api/search?q={q}")["skills"][:20]:
+            for s in call(con, f"/api/search?q={q}")["tasks"][:20]:
                 tags = " ".join("#" + t for t in s.get("tags") or [])
                 print(f"{s['name']}  {tags}  {s['description']}", file=out)
         elif cmd == "collections":
             for c in call(con, "/api/collections")["collections"]:
-                print(f"{c['name']}  {c['title']}  ({len(c['skills'])} skills: {', '.join(c['skills'])})", file=out)
+                print(f"{c['name']}  {c['title']}  ({len(c['tasks'])} tasks: {', '.join(c['tasks'])})", file=out)
         elif cmd == "publish" and rest:
+            anonymous = "--anonymous" in rest
+            rest = [r for r in rest if r != "--anonymous"]
             opts = dict(zip(rest[1::2], rest[2::2]))
-            unknown = set(opts) - {"--task", "--kind", "--community", "--note"}
+            unknown = set(opts) - {"--area", "--kind", "--community", "--note", "--language"}
             if unknown or len(rest) % 2 == 0:
                 print(USAGE, file=out)
                 return 2
-            got = publish(con, rest[0], opts.get("--task"), opts.get("--kind"), opts.get("--community"),
-                          opts.get("--note", ""))
+            got = publish(con, rest[0], opts.get("--area"), opts.get("--kind"), opts.get("--community"),
+                          opts.get("--note", ""), opts.get("--language"), anonymous)
             said = {"active": "It is served now.", "pending": "It waits for an admin's review.",
                     "rejected": "It was refused."}.get(got["status"], got["status"])
-            print(f"Published {got['skill']}, version {got['version'][:6]}. {said}", file=out)
+            print(f"Published {got['task']}, skill {got['skill'][:6]}. {said}", file=out)
             for finding in got.get("findings") or []:
                 print(f"  {finding['level']}: {finding['what']} ({finding['where']})", file=out)
             return 1 if got["status"] == "rejected" else 0
@@ -930,20 +1087,20 @@ def cli(con, argv, out=None):
                 accept(con, rest[0])
             where = folder if isinstance(folder, Path) else " and ".join(str(f) for f in folder)
             print(f"Installed {rest[0]} in {where}. Its text can change once a week; you will see a line "
-                  "when it does. Reports are sent only after `commonplace settings auto_send_reports on`, "
-                  "or by `commonplace commons send`.", file=out)
+                  "when it does. Reports are sent only after `musain settings auto_send_reports on`, "
+                  "or by `musain commons send`.", file=out)
         elif cmd == "uninstall" and rest:
             uninstall(con, rest[0])
             print(f"Removed {rest[0]}.", file=out)
         elif cmd == "list":
-            for s in call(con, "/api/skills")["skills"]:
-                print(f"{s['name']}  [{s['category']}, {s['label']}, {s['versions']} versions]  {s['description']}",
+            for s in call(con, "/api/tasks")["tasks"]:
+                print(f"{s['name']}  [{s['area']}, {s['label']}, {s['skills']} skills]  {s['description']}",
                       file=out)
         elif cmd == "status":
-            for s in con.execute("SELECT name FROM commons_skills ORDER BY name").fetchall():
+            for s in con.execute("SELECT name FROM commons_tasks ORDER BY name").fetchall():
                 a = refresh(con, s["name"])
                 until = datetime.datetime.fromtimestamp(a["end"]).strftime("%Y-%m-%d") if a else "?"
-                print(f"{s['name']}: version {a['version'][:6] if a else '?'} until {until}"
+                print(f"{s['name']}: skill {a['skill'][:6] if a else '?'} until {until}"
                       + (f" ({a['note']})" if a and a["note"] else ""), file=out)
             for line in notices(con):
                 print(line, file=out)
@@ -962,7 +1119,7 @@ def cli(con, argv, out=None):
         elif cmd == "traces":
             if not db.setting(con, "send_traces"):
                 print("Traces are off. They hold your requests and the assistant's answers in full. Turn them on "
-                      "with `commonplace settings send_traces on`, only for a server your organisation runs.", file=out)
+                      "with `musain settings send_traces on`, only for a server your organisation runs.", file=out)
             else:
                 sent, failed = send_traces(con)
                 print(f"Sent {sent} traces." + (f" The server refused {failed}." if failed else ""), file=out)
@@ -979,7 +1136,7 @@ def cli(con, argv, out=None):
         elif cmd == "corrections":
             for r in con.execute("SELECT * FROM commons_corrections ORDER BY ts").fetchall():
                 for it in json.loads(r["items"]):
-                    print(f"{r['skill']}  {it['id']}: {it['quote']}", file=out)
+                    print(f"{r['task']}  {it['id']}: {it['quote']}", file=out)
         elif cmd == "delete":
             got = call(con, "/api/delete", {})
             con.execute("UPDATE commons_reports SET sent_hash = NULL, sent_ts = NULL")

@@ -13,12 +13,12 @@ Building blocks ("kind"):
   shell_commands       shell commands; optional phrases to match; outcome any | failed | succeeded
   files_edited         distinct files edited; optional file patterns such as *.tex or paper/*
   minutes              minutes from the skill loading to the last event of the session
-  corrections          corrections sorted into the task's list on the computer; optional one kind
-  pack                 a number computed by an installed pack's own code (platform tasks only)
+  corrections          corrections sorted into the area's list on the computer; optional one kind
+  pack                 a number computed by an installed pack's own code (platform areas only)
 
 Phrases match whole words, ignoring case ("why" matches "Why?" but not "whyever"). Regular expressions are
-not accepted: some take hours on a short message, and no check can tell all of those apart, so a task could
-hang the server or every member's computer. An older stored task loses its "re:" patterns when read, and
+not accepted: some take hours on a short message, and no check can tell all of those apart, so an area could
+hang the server or every member's computer. An older stored area loses its "re:" patterns when read, and
 the plugin matches every phrase it receives as plain words, never as a pattern.
 """
 
@@ -62,22 +62,22 @@ def _phrases(value, where, strict=True):
             if strict:
                 raise Invalid(f"{where}: patterns (re:...) are not accepted; write the words as phrases, one per "
                               "line, such as: that's wrong")
-            continue                                   # an older stored task: its pattern is dropped
+            continue                                   # an older stored area: its pattern is dropped
         out.append(p)
     return out
 
 
 def validate(defs, allow_pack=False, corrections=(), strict=True):
     """-> a clean list of metric definitions, or raises Invalid with a reason a person can act on.
-    strict=False reads a stored task: what newer rules refuse is dropped instead of refused."""
+    strict=False reads a stored area: what newer rules refuse is dropped instead of refused."""
     if not isinstance(defs, list) or not defs:
-        raise Invalid("a task needs at least one metric")
+        raise Invalid("an area needs at least one metric")
     if len(defs) > 20:
-        raise Invalid("a task has at most 20 metrics")
+        raise Invalid("an area has at most 20 metrics")
     seen, out = set(), []
     kinds = {c["id"] for c in corrections}
     for i, d in enumerate(defs, 1):
-        if isinstance(d, str):                     # older tasks listed only the names of pack metrics
+        if isinstance(d, str):                     # older areas listed only the names of pack metrics
             d = {"name": d, "kind": "pack"}
         if not isinstance(d, dict):
             raise Invalid(f"metric {i} is not an object")
@@ -91,7 +91,7 @@ def validate(defs, allow_pack=False, corrections=(), strict=True):
         if kind not in KINDS:
             raise Invalid(f"{where}: unknown kind {kind!r}")
         if kind == "pack" and not allow_pack:
-            raise Invalid(f"{where}: only platform tasks may use a pack's own code")
+            raise Invalid(f"{where}: only platform areas may use a pack's own code")
         clean = {"name": name, "kind": kind, "label": str(d.get("label") or name.replace("_", " "))[:80],
                  "better": "lower" if d.get("better") == "lower" else "higher"}
         if kind in ("user_messages", "assistant_messages", "last_user_message", "shell_commands"):
@@ -117,7 +117,7 @@ def validate(defs, allow_pack=False, corrections=(), strict=True):
         if kind == "corrections":
             only = d.get("only") or None
             if only is not None and only not in kinds | {"other"}:
-                raise Invalid(f"{where}: {only!r} is not in the task's list of corrections")
+                raise Invalid(f"{where}: {only!r} is not in the area's list of corrections")
             clean["only"] = only
         out.append(clean)
     return out

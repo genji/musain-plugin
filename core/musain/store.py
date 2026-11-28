@@ -12,7 +12,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-APP = "commonplace"
+APP = "musain"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -34,13 +34,27 @@ CREATE TABLE IF NOT EXISTS skill_versions (
 """
 
 
+def _move_old_folder(path):
+    """The project was called commonplace: move ~/.local/share/commonplace here once, and leave a link at the old
+    place so a plugin still installed under the old name keeps writing to the same store."""
+    old = path.with_name("commonplace")
+    try:
+        if not path.exists() and old.is_dir() and not old.is_symlink():
+            old.rename(path)
+            old.symlink_to(path, target_is_directory=True)
+    except OSError:
+        pass
+
+
 def data_dir():
     # A fixed per-user location, so the hooks (run by Claude Code) and the
     # command line (run by the person) read and write the same store.
-    root = os.environ.get("COMMONPLACE_DATA") or os.path.join(
+    root = os.environ.get("MUSAIN_DATA") or os.path.join(
         os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), APP
     )
     path = Path(root)
+    if not os.environ.get("MUSAIN_DATA"):
+        _move_old_folder(path)
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o700)  # home folders on shared clusters can be readable by others
