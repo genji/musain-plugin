@@ -130,6 +130,15 @@ def handle(con, record, packs=None, auto_send=None):
     dispatch(con, record, packs)
     con.commit()
     try:
+        from . import provenance
+        provenance.on_record(con, record)
+        con.commit()
+    except Exception as exc:  # nor must the provenance log
+        db.log(con, "provenance_error", sid, error=repr(exc)[:300])
+        con.commit()
+        if os.environ.get("MUSAIN_DEBUG"):
+            raise
+    try:
         from . import commons
         commons.on_record(con, record)
     except Exception as exc:  # the commons must not break the session either

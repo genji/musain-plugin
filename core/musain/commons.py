@@ -27,11 +27,12 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import kinds, store as db
+from . import backup, kinds, provenance, store as db
 
 FORMAT = 1
 REPORT_FIELDS = ("format", "report_id", "pseudonym", "task", "skill", "assignment_id", "day", "tool", "model",
-                 "model_group", "loaded", "metrics", "corrections")
+                 "model_group", "loaded", "metrics", "corrections", "upstream", "activity", "session_key")
+OPTIONAL_FIELDS = ("upstream", "activity", "session_key")      # a server from before these fields refuses them; send without
 PUBLIC = "public"
 TIMEOUT = 4
 REBUILD_DAYS = 14          # reports of sessions this recent are rebuilt, so a late metric gets sent
@@ -347,6 +348,11 @@ def remove_written(folder, keep=()):
 INSTALLERS = {}
 
 
+def sk_community(con, name):
+    r = con.execute("SELECT community FROM commons_tasks WHERE name = ?", (name,)).fetchone()
+    return r["community"] if r else PUBLIC
+
+
 def last_model(con):
     row = con.execute("SELECT data FROM session_log WHERE kind = 'model' ORDER BY id DESC LIMIT 1").fetchone()
     return json.loads(row["data"]).get("model") if row else None
@@ -653,6 +659,8 @@ def on_record(con, record):
     computer connected to a commons syncs the member's list (what they added or removed on the site)."""
     if record["kind"] == "session_start":
         sync_list(con)
+    if record["kind"] == "session_end" and meta(con, "token") and backup.due(con, db.now()):
+        backup_in_background()
     if not enabled(con):
         return
     kind, sid = record["kind"], record.get("session")
@@ -799,6 +807,11 @@ def build_reports(con, packs=None, days=REBUILD_DAYS):
             "model_group": model_group(models[-1] if models else None), "loaded": bool(loaded),
             "metrics": {k: measured[k] for k in spec["metrics"] if k in measured},
             "corrections": {k: v for k, v in (json.loads(corr["counts"]) if corr else {}).items() if k in allowed},
+            "upstream": provenance.upstream(con, session, model_group, space=sk_community(con, name)),
+            "activity": provenance.activity(con, session),
+            # the same for this session's reports to other tasks, so that a community gathering several linked
+            # tasks counts the session once; it says nothing about the session itself
+            "session_key": hashlib.sha256(f"musain-session\0{session}".encode()).hexdigest()[:24],
         }
         assert tuple(body) == REPORT_FIELDS
         old = con.execute("SELECT * FROM commons_reports WHERE report_id = ?", (body["report_id"],)).fetchone()
@@ -821,21 +834,90 @@ def pending(con):
             if hashlib.sha256(r["body"].encode()).hexdigest() != r["sent_hash"]]
 
 
-def send(con):
-    """Send every pending report. -> (sent, failed)"""
-    sent = failed = 0
-    for body in pending(con):
+BATCH = 50                                           # reports per request
+
+
+def _send_one(con, body):
+    """One report on its own: for a server without /api/reports, or one the batch refused. -> answer or None"""
+    for b in (body, {k: v for k, v in body.items() if k not in OPTIONAL_FIELDS}):
         try:
-            got = call(con, "/api/report", body)
-        except ServerError:
-            failed += 1
-            continue
-        con.execute("UPDATE commons_reports SET sent_hash = ?, sent_ts = ?, evidence = ? WHERE report_id = ?",
-                    (hashlib.sha256(json.dumps(body).encode()).hexdigest(), db.now(),
-                     int(bool(got.get("evidence"))), body["report_id"]))
-        sent += 1
+            return call(con, "/api/report", b)
+        except ServerError as exc:
+            if b is not body or not any(f in str(exc) for f in OPTIONAL_FIELDS):
+                return None                              # else: a server from before the fields, try without
+
+
+def send(con):
+    """Send every pending report, BATCH to a request. -> (sent, failed)"""
+    sent = failed = 0
+    todo = pending(con)
+    for i in range(0, len(todo), BATCH):
+        chunk = todo[i:i + BATCH]
+        try:
+            answers = call(con, "/api/reports", {"reports": chunk})["results"]
+        except ServerError as exc:
+            if "not found" not in str(exc):
+                failed += len(chunk)
+                continue
+            answers = [None] * len(chunk)                # a server from before batches: one by one
+        for body, got in zip(chunk, answers):
+            if got is None or "error" in got:
+                got = _send_one(con, body)
+            if got is None:
+                failed += 1
+                continue
+            con.execute("UPDATE commons_reports SET sent_hash = ?, sent_ts = ?, evidence = ? WHERE report_id = ?",
+                        (hashlib.sha256(json.dumps(body).encode()).hexdigest(), db.now(),
+                         int(bool(got.get("evidence"))), body["report_id"]))
+            sent += 1
     con.commit()
+    if db.setting(con, "share_provenance_summary"):
+        try:
+            send_summaries(con)
+        except ServerError:
+            pass                                         # tried again with the next send
     return sent, failed
+
+
+def summaries(con, now=None, weeks=4):
+    """Weekly provenance summaries not sent yet: whole weeks (Monday to Monday, UTC), at most `weeks` back."""
+    now = now or db.now()
+    today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+    this_monday = today - datetime.timedelta(days=today.weekday())
+    last = meta(con, "summary_week") or ""
+    out = []
+    for back in range(weeks, 0, -1):
+        monday = this_monday - datetime.timedelta(weeks=back)
+        y, w, _ = monday.isocalendar()
+        week = f"{y}-W{w:02d}"
+        if week <= last:
+            continue
+        start = datetime.datetime.combine(monday, datetime.time(), datetime.timezone.utc).timestamp()
+        body = {"format": FORMAT, "week": week} | provenance.summary(con, start, start + 7 * 86400, model_group)
+        if body["sessions"]:
+            out.append(body)
+    return out
+
+
+def send_summaries(con, now=None):
+    """Send the weekly summaries under the public pseudonym. -> how many"""
+    n = 0
+    for body in summaries(con, now):
+        call(con, "/api/provenance-summary", body | {"pseudonym": pseudonym(con)})
+        meta(con, "summary_week", body["week"])
+        con.commit()
+        n += 1
+    return n
+
+
+def backup_in_background():
+    """A copy can take a few seconds, so it runs detached from the session that just ended."""
+    from . import CORE_ROOT
+    try:
+        subprocess.Popen([sys.executable, str(CORE_ROOT / "cp.py"), "commons", "backup", "now"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 # ---------- corrections, sorted on this computer ----------
@@ -1004,6 +1086,9 @@ traces                 send full traces to your organisation's own server (off u
 sort [--session ID]    sort the corrections of a session into the area's list (uses your assistant)
 corrections            what was counted, with your own words (never sent)
 delete                 remove everything you sent from the server
+forget                 erase the provenance log on this computer (which sessions used what others produced)
+backup on|off|now      keep an encrypted copy of that log on the server (you keep the key)
+restore CODE           bring the log back on a new or second computer, from your recovery code
 """
 
 
@@ -1110,7 +1195,13 @@ def cli(con, argv, out=None):
             build_reports(con)
             todo = pending(con)
             print(json.dumps(todo, indent=2), file=out)
-            print(f"{len(todo)} reports would be sent. Nothing else leaves this computer.", file=out)
+            weekly = summaries(con) if db.setting(con, "share_provenance_summary") else []
+            if weekly:
+                print(json.dumps(weekly, indent=2), file=out)
+            print(f"{len(todo)} reports" + (f" and {len(weekly)} weekly summaries" if weekly else "")
+                  + " would be sent. Nothing else leaves this computer"
+                  + (", apart from the encrypted backup, which the server cannot read." if backup.key(con) else "."),
+                  file=out)
         elif cmd == "send":
             build_reports(con)
             sent, failed = send(con)
@@ -1137,6 +1228,37 @@ def cli(con, argv, out=None):
             for r in con.execute("SELECT * FROM commons_corrections ORDER BY ts").fetchall():
                 for it in json.loads(r["items"]):
                     print(f"{r['task']}  {it['id']}: {it['quote']}", file=out)
+        elif cmd == "backup" and rest == ["on"]:
+            code = backup.turn_on(con)
+            if code is None:
+                print("Backups are already on for this computer.", file=out)
+            else:
+                print("Backups are on. This is your recovery code. It is shown once and never sent; keep it "
+                      "somewhere safe (a password manager). Without it nobody, including you, can read the copy.\n\n"
+                      f"    {code}\n\nOn another computer: musain commons restore <code>.", file=out)
+                n = backup.upload(con, call, db.now())
+                print(f"Sent the first encrypted copy ({n} part{'s' if n != 1 else ''}).", file=out)
+        elif cmd == "backup" and rest == ["now"]:
+            n = backup.upload(con, call, db.now())
+            print(f"Sent an encrypted copy of the provenance log ({n} part{'s' if n != 1 else ''}).", file=out)
+        elif cmd == "backup" and rest == ["off"]:
+            got = call(con, "/api/backup/delete", {})
+            con.execute("DELETE FROM meta WHERE key LIKE 'backup:%'")
+            con.commit()
+            print(f"Backups are off. Removed {got.get('deleted', 0)} copies from the server and the key from this "
+                  "computer.", file=out)
+        elif cmd == "backup" and rest in ([], ["status"]):
+            last = backup._meta(con, "last")
+            print("Backups are " + ("on" if backup.key(con) else "off") + "." + (
+                f" Last copy: {datetime.datetime.fromtimestamp(float(last)).strftime('%Y-%m-%d %H:%M')}."
+                if last else ""), file=out)
+        elif cmd == "restore" and len(rest) == 1:
+            backup.use_code(con, rest[0])
+            n = backup.restore(con, call)
+            print(f"Restored: {n} sessions added to this computer's log. Backups are on here too.", file=out)
+        elif cmd == "forget":
+            n = provenance.forget(con)
+            print(f"Erased the provenance log on this computer ({n} sessions).", file=out)
         elif cmd == "delete":
             got = call(con, "/api/delete", {})
             con.execute("UPDATE commons_reports SET sent_hash = NULL, sent_ts = NULL")

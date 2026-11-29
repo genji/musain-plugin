@@ -106,6 +106,8 @@ SETTINGS = {
     # key: (default, meaning)
     "auto_approve_details": (False, "send details to the website without asking each time"),
     "auto_send_reports": (False, "send commons reports at the end of each session without asking"),
+    "share_provenance_summary": (False, "with reports, send a weekly count of sessions and of which kinds of model "
+                                        "built on which (numbers only)"),
     "send_traces": (False, "send full traces (requests and answers) to my organisation's own server"),
     "sort_corrections": (False, "sort my corrections into the category's list with my assistant (uses tokens)"),
 }
