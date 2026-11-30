@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS prov_skills (session TEXT, skill TEXT, ts REAL, PRIMA
 CREATE TABLE IF NOT EXISTS prov_files (id INTEGER PRIMARY KEY, session TEXT, ts REAL, project TEXT, path TEXT,
     content TEXT, mtime REAL, op TEXT);
 CREATE INDEX IF NOT EXISTS prov_files_content ON prov_files (content, op);
-CREATE INDEX IF NOT EXISTS prov_files_session ON prov_files (session);
+DROP INDEX IF EXISTS prov_files_session;
+CREATE INDEX IF NOT EXISTS prov_files_by_session ON prov_files (session, path);
 CREATE TABLE IF NOT EXISTS prov_jobs (id INTEGER PRIMARY KEY, session TEXT, ts REAL, project TEXT, program TEXT,
     command TEXT, exit_code INTEGER);
 CREATE INDEX IF NOT EXISTS prov_jobs_project ON prov_jobs (project, ts);
@@ -155,18 +156,23 @@ def program(command):
     return "other"
 
 
-def _session(con, record):
-    sid = record.get("session") or ""
-    if not con.execute("SELECT 1 FROM prov_sessions WHERE session = ?", (sid,)).fetchone():
-        con.execute("INSERT INTO prov_sessions VALUES (?,?,?,?,NULL)",
-                    (sid, record.get("tool") or "unknown", _h(con, project_root(record.get("cwd"))), record["ts"]))
-    return sid
+def _file(con, sid, ts, project, path, op):
+    """Note that a session read or wrote a file. The same file, unchanged, read again by the same session is kept
+    once. -> (content hash, mtime, new)"""
+    digest, mtime = content_hash(path)
+    ph = _h(con, path)
+    if con.execute("SELECT 1 FROM prov_files WHERE session = ? AND path = ? AND op = ? AND content IS ?",
+                   (sid, ph, op, digest)).fetchone():
+        return digest, mtime, False
+    con.execute("INSERT INTO prov_files (session, ts, project, path, content, mtime, op) VALUES (?,?,?,?,?,?,?)",
+                (sid, ts, project, ph, digest, mtime, op))
+    return digest, mtime, True
 
 
 def _read(con, sid, ts, project, path):
-    digest, mtime = content_hash(path)
-    con.execute("INSERT INTO prov_files (session, ts, project, path, content, mtime, op) VALUES (?,?,?,?,?,?,?)",
-                (sid, ts, project, _h(con, path), digest, mtime, "read"))
+    digest, mtime, new = _file(con, sid, ts, project, path, "read")
+    if not new:                                      # already linked when first read
+        return
     linked = False
     if digest:
         for r in con.execute("SELECT DISTINCT session FROM prov_files WHERE content = ? AND op = 'write' AND session != ?",
@@ -184,10 +190,10 @@ def _read(con, sid, ts, project, path):
 def on_record(con, record):
     """Called by the engine for every record, whether or not a commons task is installed."""
     ensure(con)
-    kind = record.get("kind")
-    sid = _session(con, record)
-    ts = record["ts"]
+    kind, sid, ts = record.get("kind"), record.get("session") or "", record["ts"]
     project = _h(con, project_root(record.get("cwd")))
+    con.execute("INSERT OR IGNORE INTO prov_sessions VALUES (?,?,?,?,NULL)",
+                (sid, record.get("tool") or "unknown", project, ts))
     if record.get("model"):
         con.execute("INSERT OR IGNORE INTO prov_models VALUES (?,?,?)", (sid, record["model"], ts))
     if kind == "skill":
@@ -198,9 +204,7 @@ def on_record(con, record):
         path = os.path.normpath(record["path"] if os.path.isabs(record["path"])
                                 else os.path.join(record.get("cwd") or "", record["path"]))
         if record.get("edit"):
-            digest, mtime = content_hash(path)
-            con.execute("INSERT INTO prov_files (session, ts, project, path, content, mtime, op) VALUES (?,?,?,?,?,?,?)",
-                        (sid, ts, project, _h(con, path), digest, mtime, "write"))
+            _file(con, sid, ts, project, path, "write")
         else:
             _read(con, sid, ts, project, path)
     elif kind == "shell":

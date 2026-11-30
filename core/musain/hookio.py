@@ -9,15 +9,9 @@ import re
 import sys
 
 from . import engine, export, packs as packs_mod, store as db
+from .skills import split_name  # noqa: F401  (the adapters take it from here)
 
 SKILL_FILE_RX = re.compile(r"""(?:^|[\s'"=])((?:~|/|\.{1,2}/)?[^\s'"]*?/skills/[^/\s'"]+)/SKILL\.md""")
-
-
-def split_name(raw):
-    """'plugin:skill' -> ('plugin', 'skill'); a bare name -> (None, 'skill')."""
-    raw = (raw or "").strip().lstrip("/")
-    plugin, _, name = raw.rpartition(":")
-    return (plugin or None), (name or None)
 
 
 def flatten(value):

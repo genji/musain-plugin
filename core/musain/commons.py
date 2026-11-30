@@ -294,6 +294,10 @@ def write_task(con, name):
     if not sk or not a or not SKILL_NAME_RX.fullmatch(name):
         return None
     spec = json.loads(a["spec"] or "{}")
+    if holder(con, name, a) != name:
+        for folder in folders_of(sk):                    # the same skill is installed once, in the other folder
+            hide_folder(folder)
+        return None
     key = spec.get("kind") or kinds.DEFAULT
     files = spec.get("files") or {}
     if key not in kinds.KINDS or kinds.check_files(key, files):
@@ -305,6 +309,31 @@ def write_task(con, name):
     for folder in folders:
         INSTALLERS.get(key, write_folder)(folder, main, files)
     return folders[0] if folders else None
+
+
+def holder(con, name, a):
+    """The installed task whose folder holds this task's skill: the linked task that drew it, when it is installed
+    here and has the same skill now; otherwise this task itself. Linked tasks (a lab's copy of its institute's task)
+    share one draw, so the person's assistant gets the skill once and one session counts for both."""
+    by = json.loads(a["spec"] or "{}").get("drawn_by") or name
+    if by == name or not con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (by,)).fetchone():
+        return name
+    other = current(con, by, a["start"])
+    return by if other and other["skill"] == a["skill"] else name
+
+
+def hide_folder(folder):
+    """Remove what the plugin wrote in a folder (its files, SKILL.md, its list), keeping what the person added."""
+    remove_written(folder)
+    for f in (kinds.MAIN, MANIFEST):
+        try:
+            (Path(folder) / f).unlink()
+        except OSError:
+            pass
+    try:
+        Path(folder).rmdir()
+    except OSError:
+        pass
 
 
 def write_folder(folder, main, files):
@@ -364,13 +393,14 @@ def current(con, name, at=None):
                        " LIMIT 1", (name, t)).fetchone()
 
 
-def refresh(con, name, at=None):
-    """Ask the server for this period's skill when the stored one has ended. Without a network the
-    stored skill stays. -> the assignment row, or None when there never was one."""
+def refresh(con, name, at=None, force=False):
+    """Ask the server for this period's skill when the stored one has ended (or now, with force: a linked task
+    was just installed and may now draw for this one). Without a network the stored skill stays.
+    -> the assignment row, or None when there never was one."""
     ensure(con)
     t = db.now() if at is None else at
     cur = current(con, name, t)
-    if cur and cur["end"] > t:
+    if cur and cur["end"] > t and not force:
         return cur
     sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     if sk is None:
@@ -382,7 +412,15 @@ def refresh(con, name, at=None):
         return cur
     spec = {"metrics": a["metrics"], "primary": a["primary"], "corrections": a["corrections"], "tools": a["tools"],
             "area": a["area"], "metric_defs": a.get("metric_defs") or [],
-            "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {}}   # what is installed, beside text
+            "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {},   # what is installed, beside text
+            "drawn_by": a.get("drawn_by") or name,    # a linked task that drew this skill for both (server graph.py)
+            "linked": a.get("linked") or [], "conflict": a.get("conflict") or []}
+    if spec["conflict"] and spec["conflict"] != (json.loads(cur["spec"] or "{}").get("conflict") if cur else None):
+        con.execute("INSERT INTO commons_notices (text) VALUES (?)",
+                    (f"You have the task {name} from communities that are not inside one another "
+                     f"({', '.join(spec['conflict'])}). You keep the skill you have now; the others do not draw for "
+                     f"it. To take part in one community's comparison only, remove the others' copies with "
+                     f"`musain commons uninstall <name>`.",))
     changed = bool(cur) and cur["skill"] != a["skill"]
     if cur and is_accepted(con, name, json.loads(cur["spec"])) and not is_accepted(con, name, spec):
         con.execute("INSERT INTO commons_notices (text) VALUES (?)",
@@ -460,14 +498,19 @@ def install(con, name, skills_dir=None, accept_counting=True):
     con.execute("INSERT OR REPLACE INTO commons_tasks VALUES (?,?,?,?,?,?)",
                 (name, community, s["area"], json.dumps([str(f) for f in folders]), db.now(), description))
     con.commit()
-    if refresh(con, name) is None:
+    tell_list(con, name, True)            # first, so that the server knows it when it decides which task draws
+    a = refresh(con, name)
+    if a is None:
         con.execute("DELETE FROM commons_tasks WHERE name = ?", (name,))
         con.commit()
+        tell_list(con, name, False)
         raise ServerError("the server gave no skill for this task")
     write_task(con, name)
     if accept_counting:
         accept(con, name)
-    tell_list(con, name, True)
+    for other in json.loads(a["spec"] or "{}").get("linked") or []:
+        if con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (other,)).fetchone():
+            refresh(con, other, force=True)   # a linked task installed here now gets this one's draw, or draws for it
     return folders[0] if len(folders) == 1 else folders
 
 
@@ -556,16 +599,11 @@ def uninstall(con, name):
     ensure(con)
     row = con.execute("SELECT folder FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     for folder in folders_of(row) if row else []:
-        remove_written(folder)
-        for leftover in (kinds.MAIN, MANIFEST):
-            if (folder / leftover).exists():
-                (folder / leftover).unlink()
-        try:
-            folder.rmdir()                # only when nothing else is left in it
-        except OSError:
-            pass
+        hide_folder(folder)               # the folder itself goes only when nothing else is left in it
     con.execute("DELETE FROM commons_tasks WHERE name = ?", (name,))
     con.commit()
+    for r in con.execute("SELECT name FROM commons_tasks").fetchall():
+        write_task(con, r["name"])        # a linked task whose skill this one held gets its own folder back
     tell_list(con, name, False)
 
 
@@ -698,11 +736,23 @@ def on_record(con, record):
         con.execute("DELETE FROM session_log WHERE ts < ?", (db.now() - LOG_DAYS * 86400,))
         con.commit()
     if kind in ("session_start", "session_end"):
-        build_reports(con)
+        build_recent(con)
         if db.setting(con, "auto_send_reports"):
             send(con)
         if kind == "session_end" and db.setting(con, "sort_corrections"):
             sort_in_background(sid)
+
+
+def build_recent(con):
+    """At a session start or end: rebuild only the sessions logged since the last build, and everything once a
+    day (an area's list accepted, a pack added). Rebuilding 14 days of sessions at every hook was most of its time."""
+    upto = con.execute("SELECT MAX(id) FROM session_log").fetchone()[0] or 0
+    full = db.now() - float(meta(con, "full_build") or 0) >= 86400
+    build_reports(con, after_id=0 if full else int(meta(con, "built_upto") or 0))
+    meta(con, "built_upto", str(upto))
+    if full:
+        meta(con, "full_build", str(db.now()))
+    con.commit()
 
 
 def log(con, session):
@@ -741,10 +791,11 @@ def session_metrics(con, session, since, area, packs, defs=None, corrections=Non
     return out
 
 
-def sessions_in_scope(con, since_ts):
+def sessions_in_scope(con, since_ts, after_id=0):
     """(session, task, assignment row, loaded, ts): every session started while a commons task was
     installed, whether or not the assistant loaded the skill (so the share of sessions that load it can
-    be reported). ts is when the task was loaded, or the start of the session."""
+    be reported). ts is when the task was loaded, or the start of the session. after_id: only sessions with a
+    log line newer than that id."""
     installed = {r["name"]: r["ts"] for r in con.execute("SELECT name, ts FROM commons_tasks")}
     loads = {}
     for r in con.execute("SELECT * FROM session_log WHERE kind = 'skill' AND ts >= ? ORDER BY id", (since_ts,)):
@@ -752,24 +803,27 @@ def sessions_in_scope(con, since_ts):
         loads.setdefault((r["session"], name), r["ts"])
     out = []
     for r in con.execute("SELECT session, MIN(ts) ts FROM session_log WHERE kind = 'session_start' AND ts >= ?"
-                         " GROUP BY session ORDER BY ts", (since_ts,)):
+                         " AND session IN (SELECT session FROM session_log WHERE id > ?) GROUP BY session ORDER BY ts",
+                         (since_ts, after_id)):
         for name, since in sorted(installed.items()):
             a = current(con, name, r["ts"])
             if a is None or r["ts"] < since - CLOCK_SLACK:
                 continue
-            loaded = (r["session"], name) in loads
-            out.append((r["session"], name, a, loaded, loads.get((r["session"], name), r["ts"])))
+            where = holder(con, name, a)                   # the folder the assistant loads it from
+            loaded = (r["session"], where) in loads
+            out.append((r["session"], name, a, loaded, loads.get((r["session"], where), r["ts"])))
     return out
 
 
-def build_reports(con, packs=None, days=REBUILD_DAYS):
-    """Build or rebuild the report of each recent session and task. Only the fixed fields are written."""
+def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
+    """Build or rebuild the report of each recent session and task (after_id: only sessions logged since). Only
+    the fixed fields are written."""
     ensure(con)
     if packs is None:
         from . import packs as packs_mod
         packs = packs_mod.active()
     built = []
-    for session, name, a, loaded, first in sessions_in_scope(con, db.now() - days * 86400):
+    for session, name, a, loaded, first in sessions_in_scope(con, db.now() - days * 86400, after_id):
         sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
         who = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?",
                           (sk["community"] if sk else PUBLIC,)).fetchone()
