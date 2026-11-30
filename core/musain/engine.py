@@ -14,10 +14,19 @@ AUTO_SEND_HOURS = 24
 
 def install_launcher():
     """Write <data>/bin/musain so skills in any pack, for any tool, can reach the core's commands (and
-    <data>/bin/commonplace, the old name, which skills written before the rename still call)."""
+    <data>/bin/commonplace, the old name, which skills written before the rename still call), and
+    ~/.local/bin/musain so the person can type `musain` in a terminal (Claude Code installs no command)."""
     path = db.data_dir() / "bin" / "musain"
     body = f'#!/bin/sh\nexec python3 "{CORE_ROOT / "cp.py"}" "$@"\n'
-    for p in (path, path.with_name("commonplace")):
+    targets = [path, path.with_name("commonplace")]
+    if not os.environ.get("MUSAIN_DATA"):   # the person's own store (tests set MUSAIN_DATA): also put `musain` where
+        cmd = Path(os.path.expanduser("~")) / ".local" / "bin" / "musain"   # a terminal finds it, as setup does
+        try:
+            if not cmd.exists() or "cp.py" in cmd.read_text():   # never replace another program of that name
+                targets.append(cmd)
+        except OSError:
+            pass
+    for p in targets:
         try:
             if not p.exists() or p.read_text() != body:
                 p.parent.mkdir(parents=True, exist_ok=True)
