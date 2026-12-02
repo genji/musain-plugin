@@ -680,6 +680,40 @@ def sync_list(con, every=60):
     return notices
 
 
+def sync_waiting(con, every=60, remind=86400):
+    """At a session start, for an admin: say how many tasks and skills wait for their review on the site. Said
+    when something new arrived since they were last told, and once a day while anything waits. -> the notice or
+    None. Members who administer nothing get an empty list from the server and hear nothing."""
+    ensure(con)
+    url = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
+    if not meta(con, "token") or not url:
+        return None
+    now = db.now()
+    if now - float(meta(con, "waiting_checked") or 0) < every:
+        return None
+    try:
+        got = call(con, "/api/waiting")
+    except ServerError:
+        return None
+    meta(con, "waiting_checked", str(now))
+    items = sorted(f"{x['task']}/{x.get('skill') or ''}" for x in got.get("review") or [])
+    told = set(json.loads(meta(con, "waiting_told") or "[]"))
+    fresh = [i for i in items if i not in told]
+    if not items or (not fresh and now - float(meta(con, "waiting_told_at") or 0) < remind):
+        meta(con, "waiting_told", json.dumps(items))
+        con.commit()
+        return None
+    n, tasks = len(items), sorted({i.split("/")[0] for i in items})
+    text = (f"{n} task{'s or skills' if n != 1 else ' or skill'} wait{'' if n != 1 else 's'} for your review on the "
+            f"commons site ({', '.join(tasks[:5])}{', ...' if len(tasks) > 5 else ''}): {url.rstrip('/')}/review. "
+            "Try a skill's programs first with `musain commons review <task>`.")
+    meta(con, "waiting_told", json.dumps(items))
+    meta(con, "waiting_told_at", str(now))
+    con.execute("INSERT INTO commons_notices (text) VALUES (?)", (text,))
+    con.commit()
+    return text
+
+
 def use(con, name, out=None):
     """Print the skill this user has now (for a person to read; the assistant reads SKILL.md)."""
     out = out or sys.stdout
@@ -718,6 +752,7 @@ def on_record(con, record):
     computer connected to a commons syncs the member's list (what they added or removed on the site)."""
     if record["kind"] == "session_start":
         sync_list(con)
+        sync_waiting(con)
     if record["kind"] == "session_end" and meta(con, "token") and backup.due(con, db.now()):
         backup_in_background()
     if not enabled(con):
