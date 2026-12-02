@@ -17,7 +17,7 @@ import re
 # key -> label (singular), plural, what it is, the folders its extra files may go in, the hint for the main text
 KINDS = {
     "skill": {"label": "Skill", "plural": "Skills", "about": "Instructions the assistant follows for one kind of work.",
-              "folders": ("scripts", "references", "assets", "examples"),
+              "folders": ("scripts", "references", "reference", "assets", "examples"),
               "main": "Instructions, written for the assistant."},
     "standard": {"label": "Standard", "plural": "Standards",
                  "about": "A rule the work must meet, such as how results are reported or a house style.",
@@ -40,10 +40,12 @@ KINDS = {
 }
 DEFAULT = "skill"
 MAIN = "SKILL.md"
-MAX_FILES = 20
+MAX_FILES = 60
 MAX_FILE = 100_000          # characters per file
-MAX_TOTAL = 300_000         # characters per version, main text included
-PATH_RX = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}(/[a-z0-9][a-z0-9_-]{0,39}){0,2}\.[a-z0-9]{1,8}", re.I)
+MAX_TOTAL = 600_000         # characters per version, main text included
+# One to five names, the last with an extension. A name may start with _ (__init__.py, _shared) but never with a
+# dot, so nothing hidden and nothing outside the item's folder (".." is refused on its own as well).
+PATH_RX = re.compile(r"[a-z0-9_][a-z0-9_.-]{0,59}(/[a-z0-9_][a-z0-9_.-]{0,59}){0,4}\.[a-z0-9]{1,8}", re.I)
 CODE = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".rb", ".pl", ".r", ".jl", ".lua", ".ps1"}
 
 
@@ -58,7 +60,7 @@ def is_code(path):
 def check_files(key, files):
     """-> list of problems with the extra files of a version (empty when they are fine).
 
-    files: {relative path: text}. A path is one to three plain names, the last with an extension, under one of
+    files: {relative path: text}. A path is one to five plain names, the last with an extension, under one of
     the kind's folders; text only. These rules keep every file inside the item's own folder when installed."""
     if key not in KINDS:
         return [f"unknown kind {str(key)[:40]!r}"]

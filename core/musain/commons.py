@@ -417,7 +417,8 @@ def refresh(con, name, at=None, force=False):
             "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {},   # what is installed, beside text
             "drawn_by": a.get("drawn_by") or name,    # a linked task that drew this skill for both (server graph.py)
             "linked": a.get("linked") or [], "conflict": a.get("conflict") or [],
-            "uses": a.get("uses") or []}             # a workflow's tasks (server workflows.py)
+            "uses": a.get("uses") or [],             # the other tasks this skill uses (server workflows.py)
+            "auto": bool(a.get("auto"))}             # the member chose automatic on the site: reports go out by themselves
     if spec["conflict"] and spec["conflict"] != (json.loads(cur["spec"] or "{}").get("conflict") if cur else None):
         con.execute("INSERT INTO commons_notices (text) VALUES (?)",
                     (f"You have the task {name} from communities that are not inside one another "
@@ -515,13 +516,13 @@ def install(con, name, skills_dir=None, accept_counting=True):
     for other in spec.get("linked") or []:
         if con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (other,)).fetchone():
             refresh(con, other, force=True)   # a linked task installed here now gets this one's draw, or draws for it
-    for used in spec.get("uses") or []:       # a workflow brings the tasks its steps use
+    for used in spec.get("uses") or []:       # a skill brings the other tasks it uses
         if not con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (used,)).fetchone():
             try:
                 install(con, used, skills_dir, accept_counting)
             except (Clash, ServerError) as why:
                 con.execute("INSERT INTO commons_notices (text) VALUES (?)",
-                            (f"The workflow {name} uses the task {used}, which was not installed: {why}.",))
+                            (f"The task {name} uses the task {used}, which was not installed: {why}.",))
                 con.commit()
     return folders[0] if len(folders) == 1 else folders
 
@@ -550,7 +551,7 @@ def read_folder(folder):
             raise ServerError(f"{rel} is not a text file; only text files can be published for now")
     out = {"name": fields.get("name") or folder.name, "description": fields.get("description", ""),
            "language": fields.get("language") or None, "text": FRONT_RX.sub("", text).strip(), "files": files}
-    if "uses" in fields:      # a workflow: `uses: task-a, task-b@3f2a` (task@skill = the author's recommended skill)
+    if "uses" in fields:      # other tasks it uses: `uses: task-a, task-b@3f2a` (task@skill = the author's recommended skill)
         out["uses"] = [x.strip() for x in fields["uses"].strip("[]").split(",") if x.strip()]
     return out
 
@@ -759,6 +760,8 @@ def on_record(con, record):
         build_recent(con)
         if db.setting(con, "auto_send_reports"):
             send(con)
+        elif automatic_tasks(con):
+            send(con, only=automatic_tasks(con))
         if kind == "session_end" and db.setting(con, "sort_corrections"):
             sort_in_background(sid)
 
@@ -921,10 +924,18 @@ def _send_one(con, body):
                 return None                              # else: a server from before the fields, try without
 
 
-def send(con):
-    """Send every pending report, BATCH to a request. -> (sent, failed)"""
+def automatic_tasks(con):
+    """Installed tasks whose member chose automatic on the site: the site draws their skill, and their reports
+    are sent after each session without `send`, since that choice says so."""
+    return {r["task"] for r in con.execute("SELECT task, spec FROM commons_assignments a WHERE assignment_id = "
+                                           "(SELECT MAX(assignment_id) FROM commons_assignments b WHERE b.task = a.task)")
+            if json.loads(r["spec"] or "{}").get("auto")}
+
+
+def send(con, only=None):
+    """Send every pending report (or only those of the tasks in `only`), BATCH to a request. -> (sent, failed)"""
     sent = failed = 0
-    todo = pending(con)
+    todo = [b for b in pending(con) if only is None or b["task"] in only]
     for i in range(0, len(todo), BATCH):
         chunk = todo[i:i + BATCH]
         try:
@@ -945,6 +956,8 @@ def send(con):
                          int(bool(got.get("evidence"))), body["report_id"]))
             sent += 1
     con.commit()
+    if only is not None:
+        return sent, failed
     send_sentences(con)
     if db.setting(con, "share_provenance_summary"):
         try:
@@ -1277,6 +1290,12 @@ publish <folder> [--area A] [--language L] [--kind K] [--community C] [--note N]
                        else a new skill for the task with the folder's name. Kinds: skill, standard, examples,
                        check. A new task needs its language (en, fr, ...): --language, or language: in SKILL.md
 uninstall <task>       (or --collection <name>)
+runner --token T [--once] [--frameworks DIR] [--server URL]
+                       run the offline screenings a community's admins start (the token comes from the task's
+                       Screen offline page); frameworks: DIR/<name>/framework.json, dummy built in
+review <task> [skill] [--no-container] [--keep]
+                       admins: try the skills of a task that wait for review in a sandbox on this computer
+                       (Docker, no network); shows what their programs try when they start
 search <words>         find tasks by name, tags, description or text
 collections            the collections you can see
 list                   tasks you can see on the server
@@ -1354,6 +1373,38 @@ def cli(con, argv, out=None):
         elif cmd == "collections":
             for c in call(con, "/api/collections")["collections"]:
                 print(f"{c['name']}  {c['title']}  ({len(c['tasks'])} tasks: {', '.join(c['tasks'])})", file=out)
+        elif cmd == "runner" and "--token" in rest:
+            from . import runner
+            pairs = [r for r in rest if r not in ("--once", "--keep")]
+            opts = dict(zip(pairs[::2], pairs[1::2]))
+            url = opts.get("--server") or os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
+            if not url:
+                print("Give the server: --server https://...", file=out)
+                return 2
+            if "--once" in rest:
+                if not runner.once(url, opts["--token"], opts.get("--frameworks"), out, keep="--keep" in rest):
+                    print("No screening waits.", file=out)
+                return 0
+            runner.loop(url, opts["--token"], opts.get("--frameworks"), out=out, keep="--keep" in rest)
+        elif cmd == "review" and rest:
+            from . import sandbox
+            container = False if "--no-container" in rest else None
+            keep = "--keep" in rest
+            rest = [r for r in rest if r not in ("--no-container", "--keep")]
+            got = call(con, f"/api/review/{rest[0]}" + (f"?skill={rest[1]}" if len(rest) > 1 else ""))
+            if not got["skills"]:
+                print(f"No skill of {rest[0]} waits for review.", file=out)
+                return 0
+            for skill in got["skills"]:
+                if skill.get("findings"):
+                    print("The site's checks found: " + "; ".join(f"{f['what']} ({f['where']})"
+                                                                for f in skill["findings"][:6]), file=out)
+                report = sandbox.review(skill, container=container, keep=keep)
+                for line in sandbox.describe(report):
+                    print(line, file=out)
+                if keep:
+                    print(f"Files kept in {report['folder']}", file=out)
+            print("Approve or decline on the site, in Review.", file=out)
         elif cmd == "publish" and rest:
             anonymous = "--anonymous" in rest
             rest = [r for r in rest if r != "--anonymous"]
