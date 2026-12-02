@@ -31,6 +31,12 @@ KINDS = {
               "about": "A script that checks an output, such as whether every number in a report exists in the data.",
               "folders": ("scripts", "references", "tests"),
               "main": "When to run the check, the command, and what to do with its result."},
+    "workflow": {"label": "Workflow", "plural": "Workflows",
+                 "about": "Steps the assistant follows across several tasks, stopping to ask you where only you "
+                          "can decide.",
+                 "folders": ("references", "examples"),
+                 "main": "The steps, written for the assistant: which task each step uses, what it hands to the next "
+                         "step, and where to stop and ask the person."},
 }
 DEFAULT = "skill"
 MAIN = "SKILL.md"

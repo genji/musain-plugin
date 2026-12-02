@@ -105,6 +105,8 @@ def pseudonym(con):
 SETTINGS = {
     # key: (default, meaning)
     "auto_approve_details": (False, "send details to the website without asking each time"),
+    "auto_approve_sentences": (False, "share the generic sentences written from my corrections without asking "
+                                      "each time (they are still checked for names, numbers and paths)"),
     "auto_send_reports": (False, "send commons reports at the end of each session without asking"),
     "share_provenance_summary": (False, "with reports, send a weekly count of sessions and of which kinds of model "
                                         "built on which (numbers only)"),

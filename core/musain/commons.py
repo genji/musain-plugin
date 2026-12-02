@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS commons_corrections (session TEXT, task TEXT, counts 
 CREATE TABLE IF NOT EXISTS commons_built (report_id TEXT PRIMARY KEY, source TEXT);
 CREATE TABLE IF NOT EXISTS commons_accepted (task TEXT, spec_hash TEXT, ts REAL, PRIMARY KEY (task, spec_hash));
 CREATE TABLE IF NOT EXISTS commons_list (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS commons_sentences (id INTEGER PRIMARY KEY, session TEXT, task TEXT, quote TEXT, text TEXT,
+    status TEXT, reason TEXT, ts REAL, sent_ts REAL, UNIQUE (session, task, quote));
 """
 
 # Model groups, from the model's name. Open models are grouped by size in billions of parameters.
@@ -414,7 +416,8 @@ def refresh(con, name, at=None, force=False):
             "area": a["area"], "metric_defs": a.get("metric_defs") or [],
             "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {},   # what is installed, beside text
             "drawn_by": a.get("drawn_by") or name,    # a linked task that drew this skill for both (server graph.py)
-            "linked": a.get("linked") or [], "conflict": a.get("conflict") or []}
+            "linked": a.get("linked") or [], "conflict": a.get("conflict") or [],
+            "uses": a.get("uses") or []}             # a workflow's tasks (server workflows.py)
     if spec["conflict"] and spec["conflict"] != (json.loads(cur["spec"] or "{}").get("conflict") if cur else None):
         con.execute("INSERT INTO commons_notices (text) VALUES (?)",
                     (f"You have the task {name} from communities that are not inside one another "
@@ -508,9 +511,18 @@ def install(con, name, skills_dir=None, accept_counting=True):
     write_task(con, name)
     if accept_counting:
         accept(con, name)
-    for other in json.loads(a["spec"] or "{}").get("linked") or []:
+    spec = json.loads(a["spec"] or "{}")
+    for other in spec.get("linked") or []:
         if con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (other,)).fetchone():
             refresh(con, other, force=True)   # a linked task installed here now gets this one's draw, or draws for it
+    for used in spec.get("uses") or []:       # a workflow brings the tasks its steps use
+        if not con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (used,)).fetchone():
+            try:
+                install(con, used, skills_dir, accept_counting)
+            except (Clash, ServerError) as why:
+                con.execute("INSERT INTO commons_notices (text) VALUES (?)",
+                            (f"The workflow {name} uses the task {used}, which was not installed: {why}.",))
+                con.commit()
     return folders[0] if len(folders) == 1 else folders
 
 
@@ -536,8 +548,11 @@ def read_folder(folder):
             files[rel] = p.read_text()
         except UnicodeDecodeError:
             raise ServerError(f"{rel} is not a text file; only text files can be published for now")
-    return {"name": fields.get("name") or folder.name, "description": fields.get("description", ""),
-            "language": fields.get("language") or None, "text": FRONT_RX.sub("", text).strip(), "files": files}
+    out = {"name": fields.get("name") or folder.name, "description": fields.get("description", ""),
+           "language": fields.get("language") or None, "text": FRONT_RX.sub("", text).strip(), "files": files}
+    if "uses" in fields:      # a workflow: `uses: task-a, task-b@3f2a` (task@skill = the author's recommended skill)
+        out["uses"] = [x.strip() for x in fields["uses"].strip("[]").split(",") if x.strip()]
+    return out
 
 
 def publish(con, folder, area=None, kind=None, community=None, note="", language=None, anonymous=False):
@@ -680,6 +695,11 @@ def notices(con):
     ensure(con)
     out = [r["text"] for r in con.execute("SELECT text FROM commons_notices ORDER BY id").fetchall()]
     con.execute("DELETE FROM commons_notices")
+    waiting = con.execute("SELECT COUNT(*) FROM commons_sentences WHERE status = 'waiting'").fetchone()[0]
+    if waiting:
+        out.append(f"{waiting} generic sentence{'s' if waiting != 1 else ''} written from your corrections "
+                   f"{'are' if waiting != 1 else 'is'} waiting for your approval before being shared: "
+                   "`musain commons sentences`.")
     for a in con.execute("SELECT * FROM commons_assignments WHERE noticed = 0").fetchall():
         what = f": {a['note']}" if a["note"] else ""
         out.append(f"The task {a['task']} changed to skill {a['skill'][:6]} for the coming week{what}. "
@@ -925,6 +945,7 @@ def send(con):
                          int(bool(got.get("evidence"))), body["report_id"]))
             sent += 1
     con.commit()
+    send_sentences(con)
     if db.setting(con, "share_provenance_summary"):
         try:
             send_summaries(con)
@@ -980,7 +1001,11 @@ SORT_PROMPT = """Below is a conversation between a user and an AI assistant, the
 Find every place where the user corrects the assistant: says something is wrong, missing, unsupported or must be redone.
 A new request, a question out of curiosity or an approval is not a correction.
 For each correction, give the kind from the list that fits it. Use "other" when none fits. Count each correction once.
-Answer with JSON only: [{{"quote": "<the user's words, at most 20 words>", "id": "<kind id or other>"}}, ...]. Answer [] when there is none.
+For a correction of kind "other", also write "generic": one sentence that any researcher could have written, of the
+form "<what was wrong or missing> when <a generic activity>", for example "the step size was not tuned for each method
+when comparing two methods". Leave out every name (of people, projects, methods, datasets, models, files), every
+number and every detail of this one piece of work. Write it in lowercase, in English.
+Answer with JSON only: [{{"quote": "<the user's words, at most 20 words>", "id": "<kind id or other>", "generic": "<only for other>"}}, ...]. Answer [] when there is none.
 
 Kinds of correction:
 {kinds}
@@ -1031,8 +1056,130 @@ def parse_sorted(text, kinds):
     out = []
     for it in items if isinstance(items, list) else []:
         if isinstance(it, dict) and isinstance(it.get("quote"), str):
-            out.append({"quote": it["quote"][:300], "id": it.get("id") if it.get("id") in ids else "other"})
+            item = {"quote": it["quote"][:300], "id": it.get("id") if it.get("id") in ids else "other"}
+            if item["id"] == "other" and isinstance(it.get("generic"), str) and it["generic"].strip():
+                item["generic"] = " ".join(it["generic"].split())[:300]
+            out.append(item)
     return out
+
+
+# ---------- generic sentences, shared only with the member's approval ----------
+# A correction that fits no listed kind is rewritten above as one generic sentence. It is checked here, then
+# waits for the member's approval (or is approved at once with the setting auto_approve_sentences). The server
+# groups similar sentences and shows a group only once 5 different people sent one, so a rare sentence is never
+# shown to other members. Sentences that fail the check stay on this computer.
+
+MODEL_RX = re.compile(r"\b(claude|gpt|gemini|grok|llama|qwen|mistral|mixtral|gemma|phi|deepseek|opus|sonnet|haiku|"
+                      r"fable|o1|o3|o4)\b", re.I)
+
+
+def sentence_problem(text, quote=""):
+    """Why this generic sentence must not leave the computer, or None. The server checks the same rules."""
+    words = text.split()
+    if not 4 <= len(words) <= 30 or len(text) > 240:
+        return "it should have 4 to 30 words"
+    if re.search(r"\d", text):
+        return "it holds a number"
+    if re.search(r"[/\\@`\"<>{}\[\]#_|]|https?:|www\.|\w\.\w", text):
+        return "it holds a path, an address, a file name or code"
+    if MODEL_RX.search(text):
+        return "it names a model"
+    if any(w[:1].isupper() and w.rstrip(".,;:!?") != "I" for w in words[1:]):
+        return "it holds a name (a capital letter inside the sentence)"
+    rare = {w.lower().strip(".,;:!?'") for w in quote.split() if len(w) >= 6} - COMMON_LONG
+    kept = {w.lower().strip(".,;:!?'") for w in words}
+    if rare & kept and quote and len(rare & kept) >= 3:
+        return "it repeats too many of your own words"
+    return None
+
+
+# Longer words that a generic sentence may share with the quote without carrying anything specific.
+COMMON_LONG = set("""analysis compare compared comparing comparison control controlled method methods result results
+baseline baselines experiment experiments should without missing tuned tuning before claims claimed figure figures
+assumption assumptions conclusion conclusions statistical significance random seeds variance error errors""".split())
+
+
+def keep_sentences(con, session, task, items):
+    """Store the generic sentences of one sorted session: checked, then waiting or approved."""
+    auto = db.setting(con, "auto_approve_sentences")
+    for it in items:
+        if not it.get("generic"):
+            continue
+        why = sentence_problem(it["generic"], it["quote"])
+        status = "held" if why else ("approved" if auto else "waiting")
+        con.execute("INSERT OR IGNORE INTO commons_sentences (session, task, quote, text, status, reason, ts)"
+                    " VALUES (?,?,?,?,?,?,?)", (session, task, it["quote"], it["generic"], status, why, db.now()))
+
+
+def sentences(con, status=None):
+    ensure(con)
+    q, args = "SELECT * FROM commons_sentences", ()
+    if status:
+        q, args = q + " WHERE status = ?", (status,)
+    return [dict(r) for r in con.execute(q + " ORDER BY id", args)]
+
+
+def decide_sentence(con, which, status):
+    """which: an id, or "all" (every waiting sentence). status: approved or declined. -> how many changed"""
+    ensure(con)
+    if which == "all":
+        n = con.execute("UPDATE commons_sentences SET status = ? WHERE status = 'waiting'", (status,)).rowcount
+    else:
+        n = con.execute("UPDATE commons_sentences SET status = ? WHERE id = ? AND status IN ('waiting', 'approved',"
+                        " 'declined')", (status, int(which))).rowcount
+    con.commit()
+    return n
+
+
+def edit_sentence(con, sid, text):
+    """The member rewrites a sentence. It is checked again; a sentence that passes is approved."""
+    ensure(con)
+    row = con.execute("SELECT * FROM commons_sentences WHERE id = ? AND sent_ts IS NULL", (int(sid),)).fetchone()
+    if row is None:
+        return "no unsent sentence with this number"
+    text = " ".join(text.split())
+    why = sentence_problem(text, row["quote"])
+    con.execute("UPDATE commons_sentences SET text = ?, status = ?, reason = ? WHERE id = ?",
+                (text, "held" if why else "approved", why, row["id"]))
+    con.commit()
+    return why
+
+
+def sentence_batches(con):
+    """Approved, unsent sentences -> [(ids, body)], one body per task, under that task's pseudonym."""
+    out = []
+    for task in [r["task"] for r in con.execute(
+            "SELECT DISTINCT task FROM commons_sentences WHERE status = 'approved' AND sent_ts IS NULL")]:
+        sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (task,)).fetchone()
+        who = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?",
+                          (sk["community"] if sk else PUBLIC,)).fetchone()
+        if not sk or not who:
+            continue
+        rows = con.execute("SELECT * FROM commons_sentences WHERE task = ? AND status = 'approved' AND sent_ts IS NULL"
+                           " ORDER BY id LIMIT 30", (task,)).fetchall()
+        items = []
+        for r in rows:
+            rep = con.execute("SELECT body FROM commons_reports WHERE session = ? AND task = ?",
+                              (r["session"], task)).fetchone()
+            b = json.loads(rep["body"]) if rep else {}
+            items.append({"text": r["text"], "skill": b.get("skill", ""), "model_group": b.get("model_group", "unknown")})
+        out.append(([r["id"] for r in rows], {"pseudonym": who["pseudonym"], "task": task, "sentences": items}))
+    return out
+
+
+def send_sentences(con):
+    """-> how many sentences the server took (a server without this feature: none, they wait)."""
+    n = 0
+    for ids, body in sentence_batches(con):
+        try:
+            call(con, "/api/sentences", body)
+        except ServerError:
+            continue
+        con.execute(f"UPDATE commons_sentences SET status = 'sent', sent_ts = ? WHERE id IN ({','.join('?' * len(ids))})",
+                    [db.now()] + ids)
+        n += len(ids)
+    con.commit()
+    return n
 
 
 def sort_session(con, session, runner=_run_model):
@@ -1050,6 +1197,7 @@ def sort_session(con, session, runner=_run_model):
             counts[it["id"]] += 1
         con.execute("INSERT OR REPLACE INTO commons_corrections VALUES (?,?,?,?,?)",
                     (session, name, json.dumps(counts), json.dumps(items), db.now()))
+        keep_sentences(con, session, name, items)
         done[name] = counts
     con.commit()
     return done
@@ -1139,6 +1287,11 @@ send                   send the pending reports
 traces                 send full traces to your organisation's own server (off unless you turned it on)
 sort [--session ID]    sort the corrections of a session into the area's list (uses your assistant)
 corrections            what was counted, with your own words (never sent)
+sentences              generic sentences written from corrections that fit no listed kind, and their state
+approve <n>|all        share a waiting sentence (or all of them); `musain settings auto_approve_sentences on`
+                       approves new ones without asking
+decline <n>|all        never share it
+edit <n> <sentence>    rewrite a sentence in your words; it is checked again, then approved
 delete                 remove everything you sent from the server
 forget                 erase the provenance log on this computer (which sessions used what others produced)
 backup on|off|now      keep an encrypted copy of that log on the server (you keep the key)
@@ -1252,7 +1405,12 @@ def cli(con, argv, out=None):
             weekly = summaries(con) if db.setting(con, "share_provenance_summary") else []
             if weekly:
                 print(json.dumps(weekly, indent=2), file=out)
+            batches = sentence_batches(con)
+            if batches:
+                print(json.dumps([b for _, b in batches], indent=2), file=out)
+            n_sent = sum(len(ids) for ids, _ in batches)
             print(f"{len(todo)} reports" + (f" and {len(weekly)} weekly summaries" if weekly else "")
+                  + (f" and {n_sent} approved sentences" if n_sent else "")
                   + " would be sent. Nothing else leaves this computer"
                   + (", apart from the encrypted backup, which the server cannot read." if backup.key(con) else "."),
                   file=out)
@@ -1282,6 +1440,26 @@ def cli(con, argv, out=None):
             for r in con.execute("SELECT * FROM commons_corrections ORDER BY ts").fetchall():
                 for it in json.loads(r["items"]):
                     print(f"{r['task']}  {it['id']}: {it['quote']}", file=out)
+        elif cmd == "sentences":
+            said = {"waiting": "waiting for you", "approved": "approved, sent with the next reports",
+                    "declined": "declined, never sent", "held": "kept here", "sent": "sent"}
+            rows = sentences(con)
+            for r in rows:
+                print(f"{r['id']:>4}  [{said.get(r['status'], r['status'])}{': ' + r['reason'] if r['reason'] else ''}]"
+                      f"  {r['task']}\n      shared as: {r['text']}\n      your words (never sent): {r['quote']}",
+                      file=out)
+            if not rows:
+                print("No sentences yet. They are written when your corrections are sorted "
+                      "(`musain settings sort_corrections on`) and fit no kind on the area's list.", file=out)
+            print("The server shows a sentence to others only within a group of similar sentences from at least 5 "
+                  "people.", file=out)
+        elif cmd in ("approve", "decline") and len(rest) == 1:
+            n = decide_sentence(con, rest[0], "approved" if cmd == "approve" else "declined")
+            print(f"{'Approved' if cmd == 'approve' else 'Declined'} {n} sentence{'s' if n != 1 else ''}.", file=out)
+        elif cmd == "edit" and len(rest) >= 2:
+            why = edit_sentence(con, rest[0], " ".join(rest[1:]))
+            print(f"Not approved: {why}." if why else "Saved and approved.", file=out)
+            return 1 if why else 0
         elif cmd == "backup" and rest == ["on"]:
             code = backup.turn_on(con)
             if code is None:
