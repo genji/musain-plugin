@@ -132,7 +132,7 @@ def enabled(con):
 # ---------- talking to the server ----------
 
 class ServerError(Exception):
-    pass
+    code = None             # the HTTP status when the server answered with an error
 
 
 class Clash(ServerError):
@@ -155,9 +155,48 @@ def call(con, path, body=None, timeout=TIMEOUT):
             reason = None
         if e.code == 401:
             raise ServerError(f"this computer's sign-in expired or was revoked: run `musain commons login {url}`")
-        raise ServerError(reason or f"the server answered {e.code}")
+        err = ServerError(reason or f"the server answered {e.code}")
+        err.code = e.code
+        raise err
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise ServerError(f"the server could not be reached ({e})")
+
+
+FEATURES_EVERY = 86400   # ask the server what it answers at most once a day
+
+
+def features(con, every=FEATURES_EVERY):
+    """What the connected server answers (GET /api/version), kept for a day. A community that hosts its own server
+    updates it on its own schedule while this plugin updates itself, so the plugin uses a newer call only when the
+    server lists it. A server older than this list answers 404: it has none of the newer features. -> a set."""
+    now = db.now()
+    url = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
+    if meta(con, "features_url") == url and now - float(meta(con, "features_at") or 0) < every:
+        return set(json.loads(meta(con, "features") or "[]"))
+    try:
+        got = call(con, "/api/version")
+        names, version = list(got.get("features") or []), str(got.get("version") or "")
+    except ServerError as e:
+        if e.code != 404:
+            return set(json.loads(meta(con, "features") or "[]"))   # unreachable: keep what we knew
+        names, version = [], ""
+    meta(con, "features", json.dumps(names))
+    meta(con, "server_version", version)
+    meta(con, "features_url", url or "")
+    meta(con, "features_at", str(now))
+    con.commit()
+    return set(names)
+
+
+def has(con, name):
+    return name in features(con)
+
+
+def need_feature(con, name, what):
+    if not has(con, name):
+        v = meta(con, "server_version")
+        raise ServerError(f"{what} needs a newer server than this one ({'release ' + v if v else 'an older release'}): "
+                          "ask its admins to update it")
 
 
 def pseudonym(con, community=PUBLIC):
@@ -395,14 +434,20 @@ def current(con, name, at=None):
                        " LIMIT 1", (name, t)).fetchone()
 
 
-def refresh(con, name, at=None, force=False):
+CHECK_EVERY = 3600      # at a session start, ask the server again after this long even within a period
+
+
+def refresh(con, name, at=None, force=False, check=False):
     """Ask the server for this period's skill when the stored one has ended (or now, with force: a linked task
-    was just installed and may now draw for this one). Without a network the stored skill stays.
+    was just installed and may now draw for this one). check (a session start): also ask when the server was last
+    asked over an hour ago, so a pick, a serving change or a removed skill on the site arrives within the hour;
+    the server keeps the same skill when nothing changed. Without a network the stored skill stays.
     -> the assignment row, or None when there never was one."""
     ensure(con)
     t = db.now() if at is None else at
     cur = current(con, name, t)
-    if cur and cur["end"] > t and not force:
+    asked = float(meta(con, f"asked:{name}") or 0)
+    if cur and cur["end"] > t and not force and not (check and t - asked >= CHECK_EVERY):
         return cur
     sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     if sk is None:
@@ -412,6 +457,7 @@ def refresh(con, name, at=None, force=False):
                                       "model_group": model_group(last_model(con))})
     except ServerError:
         return cur
+    meta(con, f"asked:{name}", str(t))
     spec = {"metrics": a["metrics"], "primary": a["primary"], "corrections": a["corrections"], "tools": a["tools"],
             "area": a["area"], "metric_defs": a.get("metric_defs") or [],
             "kind": a.get("kind") or kinds.DEFAULT, "files": a.get("files") or {},   # what is installed, beside text
@@ -432,7 +478,8 @@ def refresh(con, name, at=None, force=False):
                      f"read the new list and accept it: `musain commons accept {name}`.",))
     con.execute("INSERT OR REPLACE INTO commons_assignments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (a["assignment_id"], name, a["skill"], a["chance"], a["start"], a["end"], a["text"], a["note"],
-                 json.dumps(spec), cur["skill"] if cur else None, 0 if changed else 1))
+                 json.dumps(spec), cur["skill"] if cur else None,
+                 cur["noticed"] if cur and cur["assignment_id"] == a["assignment_id"] else 0 if changed else 1))
     con.commit()
     write_task(con, name)
     return current(con, name, t)
@@ -692,6 +739,8 @@ def sync_waiting(con, every=60, remind=86400):
     if now - float(meta(con, "waiting_checked") or 0) < every:
         return None
     try:
+        if not has(con, "waiting"):
+            return None
         got = call(con, "/api/waiting")
     except ServerError:
         return None
@@ -762,7 +811,7 @@ def on_record(con, record):
     if kind == "session_start":
         keep = {"tool": record["tool"], "source": record.get("source")}
         for s in con.execute("SELECT name FROM commons_tasks").fetchall():
-            refresh(con, s["name"])
+            refresh(con, s["name"], check=True)
         sync_collections(con)
     elif kind == "prompt":
         keep = {"text": record.get("text") or ""}
@@ -1426,6 +1475,7 @@ def cli(con, argv, out=None):
             container = False if "--no-container" in rest else None
             keep = "--keep" in rest
             rest = [r for r in rest if r not in ("--no-container", "--keep")]
+            need_feature(con, "review-files", "Trying a skill's programs")
             got = call(con, f"/api/review/{rest[0]}" + (f"?skill={rest[1]}" if len(rest) > 1 else ""))
             if not got["skills"]:
                 print(f"No skill of {rest[0]} waits for review.", file=out)
