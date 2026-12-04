@@ -59,7 +59,20 @@ CREATE TABLE IF NOT EXISTS commons_accepted (task TEXT, spec_hash TEXT, ts REAL,
 CREATE TABLE IF NOT EXISTS commons_list (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS commons_sentences (id INTEGER PRIMARY KEY, session TEXT, task TEXT, quote TEXT, text TEXT,
     status TEXT, reason TEXT, ts REAL, sent_ts REAL, UNIQUE (session, task, quote));
+CREATE TABLE IF NOT EXISTS commons_servers (url TEXT PRIMARY KEY, token TEXT, added REAL);
+CREATE TABLE IF NOT EXISTS commons_pseudonyms_at (server TEXT, community TEXT, pseudonym TEXT,
+    PRIMARY KEY (server, community));
+CREATE TABLE IF NOT EXISTS commons_list_at (server TEXT, name TEXT, PRIMARY KEY (server, name));
 """
+# Columns added after the first version. commons_tasks.server and commons_collections.server: the address of the
+# server it came from, NULL for the first server this computer connected to (see connected). commons_tasks.copy_of:
+# [address, task] when the server says the task is its copy of a task on another server (a self-hosted server's copy
+# of a public task).
+# commons_assignments: assignment_id is this computer's own number for the row (two servers number theirs
+# independently); server_id is the server's number for it, sent back in reports (NULL in rows written before: then
+# assignment_id is the server's number, from the first server). commons_reports.server: where the report goes.
+COLUMNS = {"commons_tasks": {"server": "TEXT", "copy_of": "TEXT"}, "commons_collections": {"server": "TEXT"},
+           "commons_assignments": {"server": "TEXT", "server_id": "INTEGER"}, "commons_reports": {"server": "TEXT"}}
 
 # Model groups, from the model's name. Open models are grouped by size in billions of parameters.
 CLOSED = ("claude", "gpt", "o1", "o3", "o4", "gemini", "grok", "fable", "opus", "sonnet", "haiku")
@@ -81,6 +94,11 @@ def model_group(model):
 def ensure(con):
     rename_levels(con)
     db.ensure(con, SCHEMA)
+    for table, cols in COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for col, decl in cols.items():
+            if col not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def rename_levels(con):
@@ -139,8 +157,65 @@ class Clash(ServerError):
     """A skill of the person's own already has the task's name in a skills folder: the plugin never writes over it."""
 
 
-def call(con, path, body=None, timeout=TIMEOUT):
-    url, token = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url"), meta(con, "token")
+class Lookalike(ServerError):
+    """The task looks like one installed here that it is not linked to: with both, the assistant picks between them."""
+
+
+# ---------- the servers this computer is connected to ----------
+# One computer can be connected to several servers: the public site and an organisation's own server. The first one
+# it connected to keeps the sign-in it always had (meta url and token, its pseudonyms in commons_pseudonyms); each
+# other one has a row in commons_servers. A server is named None for the first one and by its address otherwise,
+# and every installed task remembers its server: its skill comes from there and its reports go there, only there.
+
+def norm(url):
+    return (url or "").rstrip("/")
+
+
+def primary(con):
+    return os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
+
+
+def connected(con):
+    """[(server, address)] of every server this computer is signed in to, the first one first."""
+    out = []
+    first = primary(con)
+    if first and meta(con, "token"):
+        out.append((None, first))
+    for r in con.execute("SELECT url FROM commons_servers ORDER BY added, url").fetchall():
+        if norm(r["url"]) != norm(first):
+            out.append((r["url"], r["url"]))
+    return out
+
+
+def url_of(con, server):
+    return primary(con) if server is None else server
+
+
+def server_named(con, url):
+    """The server at this address -> None (the first one) or its address; KeyError when not connected."""
+    for server, address in connected(con):
+        if norm(address) == norm(url):
+            return server
+    raise KeyError(url)
+
+
+def host(url):
+    return urllib.parse.urlparse(url or "").hostname or url or "?"
+
+
+def task_server(con, name):
+    r = con.execute("SELECT server FROM commons_tasks WHERE name = ?", (name,)).fetchone()
+    return r["server"] if r else None
+
+
+def call(con, path, body=None, timeout=TIMEOUT, server=None):
+    """A request to one server: the first one (server None) or the one at that address."""
+    url = url_of(con, server)
+    if server is None:
+        token = meta(con, "token")
+    else:
+        r = con.execute("SELECT token FROM commons_servers WHERE url = ?", (server,)).fetchone()
+        token = r["token"] if r else None
     if not url:
         raise ServerError("not connected: run `musain commons login <server address>`")
     req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
@@ -165,50 +240,71 @@ def call(con, path, body=None, timeout=TIMEOUT):
 FEATURES_EVERY = 86400   # ask the server what it answers at most once a day
 
 
-def features(con, every=FEATURES_EVERY):
+def features(con, every=FEATURES_EVERY, server=None):
     """What the connected server answers (GET /api/version), kept for a day. A community that hosts its own server
     updates it on its own schedule while this plugin updates itself, so the plugin uses a newer call only when the
     server lists it. A server older than this list answers 404: it has none of the newer features. -> a set."""
     now = db.now()
-    url = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
-    if meta(con, "features_url") == url and now - float(meta(con, "features_at") or 0) < every:
-        return set(json.loads(meta(con, "features") or "[]"))
+    url = url_of(con, server)
+    at = "" if server is None else f"@{server}"
+    if meta(con, "features_url" + at) == url and now - float(meta(con, "features_at" + at) or 0) < every:
+        return set(json.loads(meta(con, "features" + at) or "[]"))
     try:
-        got = call(con, "/api/version")
+        got = call(con, "/api/version", server=server)
         names, version = list(got.get("features") or []), str(got.get("version") or "")
     except ServerError as e:
         if e.code != 404:
-            return set(json.loads(meta(con, "features") or "[]"))   # unreachable: keep what we knew
+            return set(json.loads(meta(con, "features" + at) or "[]"))   # unreachable: keep what we knew
         names, version = [], ""
-    meta(con, "features", json.dumps(names))
-    meta(con, "server_version", version)
-    meta(con, "features_url", url or "")
-    meta(con, "features_at", str(now))
+    meta(con, "features" + at, json.dumps(names))
+    meta(con, "server_version" + at, version)
+    meta(con, "features_url" + at, url or "")
+    meta(con, "features_at" + at, str(now))
     con.commit()
     return set(names)
 
 
-def has(con, name):
-    return name in features(con)
+def has(con, name, server=None):
+    return name in features(con, server=server)
 
 
-def need_feature(con, name, what):
-    if not has(con, name):
-        v = meta(con, "server_version")
+def need_feature(con, name, what, server=None):
+    if not has(con, name, server):
+        v = meta(con, "server_version" + ("" if server is None else f"@{server}"))
         raise ServerError(f"{what} needs a newer server than this one ({'release ' + v if v else 'an older release'}): "
                           "ask its admins to update it")
 
 
-def pseudonym(con, community=PUBLIC):
-    """A random name for this user in one community, made here, different in every community."""
+def known_pseudonym(con, community=PUBLIC, server=None):
+    """The pseudonym already made for this community on this server, or None (no network)."""
     ensure(con)
-    row = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?", (community,)).fetchone()
-    if row:
-        return row["pseudonym"]
-    got = call(con, "/api/pseudonym", {"community": community, "pseudonym": secrets.token_hex(8)})["pseudonym"]
-    con.execute("INSERT INTO commons_pseudonyms VALUES (?, ?)", (community, got))
+    if server is None:
+        row = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?", (community,)).fetchone()
+    else:
+        row = con.execute("SELECT pseudonym FROM commons_pseudonyms_at WHERE server = ? AND community = ?",
+                          (server, community)).fetchone()
+    return row["pseudonym"] if row else None
+
+
+def pseudonym(con, community=PUBLIC, server=None):
+    """A random name for this user in one community of one server, made here, different in every community."""
+    got = known_pseudonym(con, community, server)
+    if got:
+        return got
+    got = call(con, "/api/pseudonym", {"community": community, "pseudonym": secrets.token_hex(8)},
+               server=server)["pseudonym"]
+    if server is None:
+        con.execute("INSERT INTO commons_pseudonyms VALUES (?, ?)", (community, got))
+    else:
+        con.execute("INSERT INTO commons_pseudonyms_at VALUES (?, ?, ?)", (server, community, got))
     con.commit()
     return got
+
+
+def task_pseudonym(con, name):
+    """The pseudonym an installed task reports under: its community's, on its server."""
+    sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
+    return known_pseudonym(con, sk["community"], sk["server"]) if sk else None
 
 
 def _post(url, path, body, timeout=10):
@@ -263,13 +359,111 @@ def safe_url(url):
     return url
 
 
+def site_address(url):
+    """The address a server gives itself (GET /api/version), so that one server reached at two addresses (an old
+    one and its new name) is known as one. None when it does not say or cannot be reached."""
+    try:
+        with urllib.request.urlopen(norm(url) + "/api/version", timeout=TIMEOUT) as r:
+            return norm(json.loads(r.read().decode()).get("address")) or None
+    except Exception:
+        return None
+
+
+_PLACES = {}
+
+
+def place(url):
+    """One name per server, whatever address reached it: the address it gives itself, else this one."""
+    url = norm(url)
+    if url not in _PLACES:
+        _PLACES[url] = site_address(url) or url
+    return _PLACES[url]
+
+
+def same_server(con, url):
+    """The connected server that is the one at this address, under this address or another one. -> server or KeyError"""
+    try:
+        return server_named(con, url)
+    except KeyError:
+        pass
+    mine = site_address(url)
+    if mine:
+        for server, address in connected(con):
+            if site_address(address) == mine:
+                return server
+    raise KeyError(url)
+
+
+def rename_server(con, old, new):
+    """A connected server (not the first one) moved to a new address: its tasks, reports and pseudonyms follow."""
+    for table in ("commons_tasks", "commons_collections", "commons_assignments", "commons_reports",
+                  "commons_pseudonyms_at", "commons_list_at"):
+        con.execute(f"UPDATE {table} SET server = ? WHERE server = ?", (new, old))
+    con.execute("UPDATE commons_servers SET url = ? WHERE url = ?", (new, old))
+
+
 def join(con, url, token):
+    """Connect to one more server, or sign in again to one already connected (at its address or a new one: the
+    server says which address it has). The first server keeps its place; another one is added beside it, so tasks
+    from both can be installed. -> the public pseudonym there."""
     ensure(con)
     url = safe_url(url)
-    meta(con, "url", url)
-    meta(con, "token", token)
+    first = primary(con)
+    try:
+        known = same_server(con, url) if first and meta(con, "token") else None
+        found = True
+    except KeyError:
+        known, found = None, False
+    if not first or not meta(con, "token") or (found and known is None):
+        meta(con, "url", url)
+        meta(con, "token", token)
+        server = None
+    elif found:
+        rename_server(con, known, url)
+        con.execute("UPDATE commons_servers SET token = ? WHERE url = ?", (token, url))
+        server = url
+    else:
+        con.execute("INSERT OR REPLACE INTO commons_servers (url, token, added) VALUES (?, ?, COALESCE("
+                    "(SELECT added FROM commons_servers WHERE url = ?), ?))", (url, token, url, db.now()))
+        server = url
     con.commit()
-    return pseudonym(con)
+    return pseudonym(con, server=server)
+
+
+def logout(con, url):
+    """Disconnect from a server: its tasks are removed from this computer, its sign-in and pseudonyms forgotten.
+    When it was the first server, the next one takes its place. -> the tasks removed."""
+    ensure(con)
+    try:
+        server = server_named(con, url)
+    except KeyError:
+        raise ServerError(f"this computer is not connected to {url}")
+    gone = [r["name"] for r in con.execute("SELECT name FROM commons_tasks WHERE server IS ?", (server,)).fetchall()]
+    for name in gone:
+        remove_here(con, name)
+    if server is not None:
+        con.execute("DELETE FROM commons_servers WHERE url = ?", (server,))
+        con.execute("DELETE FROM commons_pseudonyms_at WHERE server = ?", (server,))
+        con.execute("DELETE FROM commons_list_at WHERE server = ?", (server,))
+    else:
+        con.execute("DELETE FROM commons_pseudonyms")
+        con.execute("DELETE FROM commons_list")
+        con.execute("DELETE FROM meta WHERE key IN ('commons:url', 'commons:token')")
+        nxt = con.execute("SELECT * FROM commons_servers ORDER BY added, url LIMIT 1").fetchone()
+        if nxt:                                       # the next server becomes the first one
+            meta(con, "url", nxt["url"])
+            meta(con, "token", nxt["token"])
+            con.execute("UPDATE commons_tasks SET server = NULL WHERE server = ?", (nxt["url"],))
+            con.execute("UPDATE commons_collections SET server = NULL WHERE server = ?", (nxt["url"],))
+            con.execute("INSERT OR REPLACE INTO commons_pseudonyms SELECT community, pseudonym FROM "
+                        "commons_pseudonyms_at WHERE server = ?", (nxt["url"],))
+            con.execute("INSERT OR IGNORE INTO commons_list SELECT name FROM commons_list_at WHERE server = ?",
+                        (nxt["url"],))
+            for t in ("commons_servers", "commons_pseudonyms_at", "commons_list_at"):
+                con.execute(f"DELETE FROM {t} WHERE {'url' if t == 'commons_servers' else 'server'} = ?",
+                            (nxt["url"],))
+    con.commit()
+    return gone
 
 
 # ---------- installed tasks and their current skill ----------
@@ -429,9 +623,15 @@ def last_model(con):
 
 
 def current(con, name, at=None):
+    """The skill this task has at that time, from the server it is installed from."""
     t = (db.now() if at is None else at) + CLOCK_SLACK
-    return con.execute("SELECT * FROM commons_assignments WHERE task = ? AND start <= ? ORDER BY assignment_id DESC"
-                       " LIMIT 1", (name, t)).fetchone()
+    return con.execute("SELECT * FROM commons_assignments WHERE task = ? AND server IS ? AND start <= ? "
+                       "ORDER BY assignment_id DESC LIMIT 1", (name, task_server(con, name), t)).fetchone()
+
+
+def server_id(a):
+    """The server's own number for an assignment row."""
+    return a["server_id"] if a["server_id"] is not None else a["assignment_id"]
 
 
 CHECK_EVERY = 3600      # at a session start, ask the server again after this long even within a period
@@ -453,8 +653,8 @@ def refresh(con, name, at=None, force=False, check=False):
     if sk is None:
         return cur
     try:
-        a = call(con, "/api/assign", {"pseudonym": pseudonym(con, sk["community"]), "task": name,
-                                      "model_group": model_group(last_model(con))})
+        a = call(con, "/api/assign", {"pseudonym": pseudonym(con, sk["community"], sk["server"]), "task": name,
+                                      "model_group": model_group(last_model(con))}, server=sk["server"])
     except ServerError:
         return cur
     meta(con, f"asked:{name}", str(t))
@@ -476,10 +676,15 @@ def refresh(con, name, at=None, force=False, check=False):
         con.execute("INSERT INTO commons_notices (text) VALUES (?)",
                     (f"The area of the task {name} changed what it counts. Nothing is counted for it until you "
                      f"read the new list and accept it: `musain commons accept {name}`.",))
-    con.execute("INSERT OR REPLACE INTO commons_assignments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (a["assignment_id"], name, a["skill"], a["chance"], a["start"], a["end"], a["text"], a["note"],
+    same = cur is not None and server_id(cur) == a["assignment_id"]
+    srv = sk["server"]
+    con.execute("DELETE FROM commons_assignments WHERE server IS ? AND COALESCE(server_id, assignment_id) = ?",
+                (srv, a["assignment_id"]))
+    con.execute("INSERT INTO commons_assignments (task, skill, chance, start, end, text, note, spec, previous, noticed,"
+                " server, server_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, a["skill"], a["chance"], a["start"], a["end"], a["text"], a["note"],
                  json.dumps(spec), cur["skill"] if cur else None,
-                 cur["noticed"] if cur and cur["assignment_id"] == a["assignment_id"] else 0 if changed else 1))
+                 cur["noticed"] if same else 0 if changed else 1, srv, a["assignment_id"]))
     con.commit()
     write_task(con, name)
     return current(con, name, t)
@@ -529,14 +734,125 @@ def accept(con, name):
     con.commit()
 
 
-def install(con, name, skills_dir=None, accept_counting=True):
-    """Install a task from the commons: fetch the skill the server drew and write it as SKILL.md.
-    accept_counting: the person has read what the area counts (see counted) and agreed."""
-    ensure(con)
-    listed = {s["name"]: s for s in call(con, "/api/tasks")["tasks"]}
-    if name not in listed:
+def find_task(con, name, server="any"):
+    """The listing of a task, and its server: on the server given, else on every connected server. A task of
+    this name on two servers is one task only when one is the other's copy; the copy then wins (the narrower
+    community serves it). -> (server, listing)"""
+    places = connected(con) if server == "any" else [(server, url_of(con, server))]
+    if not places:
+        raise ServerError("not connected: run `musain commons login <server address>`")
+    found, failed = [], None
+    for srv, url in places:
+        try:
+            listed = {t["name"]: t for t in call(con, "/api/tasks", server=srv)["tasks"]}
+        except ServerError as e:
+            failed = e
+            continue
+        if name in listed:
+            found.append((srv, url, listed[name]))
+    if not found:
+        if failed and len(places) == 1:
+            raise failed
         raise ServerError(f"no task named {name} that you can see")
-    s = listed[name]
+    if len(found) > 1:
+        copies = [f for f in found if any(copy_of(f[2]) and (place(copy_of(f[2])[0]), copy_of(f[2])[1]) ==
+                                          (place(o[1]), name) for o in found if o is not f)]
+        if len(copies) != 1:
+            raise ServerError(f"there is a task named {name} on " + " and on ".join(host(f[1]) for f in found)
+                              + ", and they are not linked: say which one with --server <address>")
+        found = copies
+    return found[0][0], found[0][2]
+
+
+def copy_of(listing):
+    """(address, task) of the task this listing is a copy of, from what its server says, or None."""
+    c = listing.get("copy_of") if isinstance(listing, dict) else None
+    if isinstance(c, dict) and c.get("server") and c.get("task"):
+        return norm(c["server"]), c["task"]
+    if isinstance(c, (list, tuple)) and len(c) == 2:
+        return norm(c[0]), c[1]
+    return None
+
+
+def installed_copy_of(row):
+    return tuple(json.loads(row["copy_of"])) if row["copy_of"] else None
+
+
+WORD_RX = re.compile(r"[a-z]{4,}")
+COMMON_WORDS = set("""when with that this your user users asks asked from into about them they what which task tasks
+skill skills using used uses have will should would their there these those other when where while help""".split())
+
+
+def words(name, description):
+    return {w.rstrip("s") for w in WORD_RX.findall(f"{name.replace('-', ' ')} {description or ''}".lower())
+            if w not in COMMON_WORDS}
+
+
+def alike(a, b):
+    """Two tasks a person would mistake for one another: most words of the shorter name and description shared."""
+    common = a & b
+    return len(common) >= 3 and len(common) >= 0.6 * min(len(a), len(b))
+
+
+def standing(con, server, name, listing):
+    """How a task from this server stands against the tasks installed here. -> (action, other installed task):
+    ("install", None); ("replace", R) when it is the copy of R, so it serves in R's place; ("covered", R) when R is
+    its copy and already serves it; ("refuse", reason); ("lookalike", R) when it is not linked to R but looks like it."""
+    url = norm(url_of(con, server))
+    mine = copy_of(listing)
+    mine = (place(mine[0]), mine[1]) if mine else None
+    for r in con.execute("SELECT * FROM commons_tasks").fetchall():
+        if r["name"] == name and r["server"] == server:
+            return "install", None                              # the same task again
+        theirs = installed_copy_of(r)
+        theirs = (place(theirs[0]), theirs[1]) if theirs else None
+        if mine == (place(url_of(con, r["server"])), r["name"]):
+            return "replace", r["name"]
+        if theirs == (place(url), name):
+            return "covered", r["name"]
+        if mine and theirs == mine:
+            return "refuse", (f"{name} on {host(url)} and {r['name']}, installed from {host(url_of(con, r['server']))}, "
+                              f"are two copies of the same task. You keep the one you installed first; uninstall it "
+                              f"first to take part in the other community's comparison instead")
+        if r["name"] == name:
+            return "refuse", (f"you already have a task named {name} from {host(url_of(con, r['server']))}, and the one "
+                              f"on {host(url)} is a different task, not linked to it. Two skills with one name would "
+                              f"overwrite each other, so it was not installed. Uninstall the other one first, or ask "
+                              f"the admins of one to make it a copy of the other")
+    new = words(name, listing.get("description"))
+    for r in con.execute("SELECT * FROM commons_tasks ORDER BY name").fetchall():
+        a = current(con, r["name"])
+        linked = json.loads(a["spec"] or "{}").get("linked") or [] if a else []
+        if r["server"] == server and name in linked:
+            continue                                    # linked on the same server: one draw serves both
+        if alike(new, words(r["name"], r["description"])):
+            return "lookalike", r["name"]
+    return "install", None
+
+
+def install(con, name, skills_dir=None, accept_counting=True, server="any", lookalikes="ask"):
+    """Install a task from the commons: fetch the skill the server drew and write it as SKILL.md.
+    accept_counting: the person has read what the area counts (see counted) and agreed.
+    server: where the task is ("any": every connected server). lookalikes: when the task looks like one installed
+    here without being linked to it, "ask" raises Lookalike (the command asks the person), "note" installs it and
+    says so in a notice, "ignore" installs it. -> the folder(s), or None when a copy installed here serves it."""
+    ensure(con)
+    server, s = find_task(con, name, server)
+    how, other = standing(con, server, name, s)
+    if how == "covered":
+        return None
+    if how == "refuse":
+        raise Clash(other)
+    lookalike_note = None
+    if how == "lookalike":
+        said = (f"{name} looks like {other}, which you already have, but the two are not linked. With both installed, "
+                f"your assistant picks between them each time, and you cannot tell in advance which one it uses")
+        if lookalikes == "ask":
+            raise Lookalike(said)
+        if lookalikes == "note":
+            lookalike_note = said + f". To keep one, run `musain commons uninstall <name>` for the other."
+    if how == "replace":
+        remove_here(con, other)                         # the copy serves in its place; the site's list keeps it
     community = s["label"].split(":", 1)[1] if s["label"].startswith("community:") else PUBLIC
     folders = [Path(skills_dir) / name] if skills_dir else [d / name for d in skill_dirs()]
     for folder in folders:
@@ -546,27 +862,32 @@ def install(con, name, skills_dir=None, accept_counting=True):
                         f"It was left as it is and {name} was not installed. Rename your folder (and the name: line "
                         f"of its SKILL.md) to install both")
     description = " ".join((s.get("description") or f"Use for {s['area']}.").split())
-    con.execute("INSERT OR REPLACE INTO commons_tasks VALUES (?,?,?,?,?,?)",
-                (name, community, s["area"], json.dumps([str(f) for f in folders]), db.now(), description))
+    up = copy_of(s)
+    con.execute("INSERT OR REPLACE INTO commons_tasks (name, community, area, folder, ts, description, server, copy_of)"
+                " VALUES (?,?,?,?,?,?,?,?)", (name, community, s["area"], json.dumps([str(f) for f in folders]),
+                                              db.now(), description, server, json.dumps(up) if up else None))
     con.commit()
     tell_list(con, name, True)            # first, so that the server knows it when it decides which task draws
     a = refresh(con, name)
     if a is None:
         con.execute("DELETE FROM commons_tasks WHERE name = ?", (name,))
         con.commit()
-        tell_list(con, name, False)
+        tell_list(con, name, False, server)
         raise ServerError("the server gave no skill for this task")
     write_task(con, name)
+    if lookalike_note:
+        con.execute("INSERT INTO commons_notices (text) VALUES (?)", (lookalike_note,))
+        con.commit()
     if accept_counting:
         accept(con, name)
     spec = json.loads(a["spec"] or "{}")
     for other in spec.get("linked") or []:
         if con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (other,)).fetchone():
             refresh(con, other, force=True)   # a linked task installed here now gets this one's draw, or draws for it
-    for used in spec.get("uses") or []:       # a skill brings the other tasks it uses
+    for used in spec.get("uses") or []:       # a skill brings the other tasks it uses, from its server
         if not con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (used,)).fetchone():
             try:
-                install(con, used, skills_dir, accept_counting)
+                install(con, used, skills_dir, accept_counting, server=server, lookalikes="note")
             except (Clash, ServerError) as why:
                 con.execute("INSERT INTO commons_notices (text) VALUES (?)",
                             (f"The task {name} uses the task {used}, which was not installed: {why}.",))
@@ -603,27 +924,38 @@ def read_folder(folder):
     return out
 
 
-def publish(con, folder, area=None, kind=None, community=None, note="", language=None, anonymous=False):
+def publish(con, folder, area=None, kind=None, community=None, note="", language=None, anonymous=False, server=None):
     """Publish a folder as a new task (area given) or as a new skill of the task with its name. A new task
     needs its language: --language, or `language:` in the SKILL.md front matter (an ISO 639-1 code).
     anonymous: the site shows "a member" in place of your name as this skill's author."""
     item = read_folder(folder)
     body = dict(item, note=note, area=area, kind=kind, language=language or item.pop("language", None),
                 label=f"community:{community}" if community else (PUBLIC if area else None), anonymous=anonymous)
-    return call(con, "/api/upload", body, timeout=20)
+    return call(con, "/api/upload", body, timeout=20, server=server)
 
 
-def install_collection(con, name, accept_counting=True):
+def install_collection(con, name, accept_counting=True, server="any"):
     """Install every task of a collection, and remember it so tasks added later arrive too. -> the new ones."""
     ensure(con)
-    got = call(con, f"/api/collection/{name}")
+    got, where, last = None, None, ServerError("not connected: run `musain commons login <server address>`")
+    for srv, _ in (connected(con) if server == "any" else [(server, None)]):
+        try:
+            got, where = call(con, f"/api/collection/{name}", server=srv), srv
+            break
+        except ServerError as e:
+            if server != "any" or len(connected(con)) == 1:
+                raise
+            last = e
+    if got is None:
+        raise last
     have = {r["name"] for r in con.execute("SELECT name FROM commons_tasks")}
     new = []
     for task in got["tasks"]:
         if task not in have:
-            install(con, task, accept_counting=accept_counting)
-            new.append(task)
-    con.execute("INSERT OR REPLACE INTO commons_collections VALUES (?,?,?)", (name, json.dumps(got["tasks"]), db.now()))
+            if install(con, task, accept_counting=accept_counting, server=where, lookalikes="note") is not None:
+                new.append(task)
+    con.execute("INSERT OR REPLACE INTO commons_collections (name, tasks, synced, server) VALUES (?,?,?,?)",
+                (name, json.dumps(got["tasks"]), db.now(), where))
     con.commit()
     return new
 
@@ -632,7 +964,7 @@ def sync_collections(con, every=86400):
     """At a session start, at most once a day: install the tasks added to the collections installed here."""
     for c in con.execute("SELECT * FROM commons_collections WHERE synced < ?", (db.now() - every,)).fetchall():
         try:
-            for task in install_collection(con, c["name"], accept_counting=False):
+            for task in install_collection(con, c["name"], accept_counting=False, server=c["server"]):
                 con.execute("INSERT INTO commons_notices (text) VALUES (?)",
                             (f"The collection {c['name']} has a new task, now installed: {task}. Nothing is "
                              f"counted for it until you run `musain commons accept {task}`.",))
@@ -658,8 +990,8 @@ def uninstall_collection(con, name):
     return gone
 
 
-def uninstall(con, name):
-    ensure(con)
+def remove_here(con, name):
+    """Take an installed task off this computer only (its server's list keeps it)."""
     row = con.execute("SELECT folder FROM commons_tasks WHERE name = ?", (name,)).fetchone()
     for folder in folders_of(row) if row else []:
         hide_folder(folder)               # the folder itself goes only when nothing else is left in it
@@ -667,60 +999,91 @@ def uninstall(con, name):
     con.commit()
     for r in con.execute("SELECT name FROM commons_tasks").fetchall():
         write_task(con, r["name"])        # a linked task whose skill this one held gets its own folder back
-    tell_list(con, name, False)
 
 
-def tell_list(con, name, on):
+def uninstall(con, name):
+    ensure(con)
+    server = task_server(con, name)
+    remove_here(con, name)
+    tell_list(con, name, False, server)
+
+
+def tell_list(con, name, on, server="installed"):
     """Keep the member's list on the site in step with this computer, so the site shows what is installed.
     Best effort: offline, the next sync_list puts it right."""
-    if on:
-        con.execute("INSERT OR IGNORE INTO commons_list (name) VALUES (?)", (name,))
+    server = task_server(con, name) if server == "installed" else server
+    if server is None:
+        q = ("INSERT OR IGNORE INTO commons_list (name) VALUES (?)" if on else "DELETE FROM commons_list WHERE name = ?")
+        con.execute(q, (name,))
     else:
-        con.execute("DELETE FROM commons_list WHERE name = ?", (name,))
+        q = ("INSERT OR IGNORE INTO commons_list_at (server, name) VALUES (?, ?)" if on else
+             "DELETE FROM commons_list_at WHERE server = ? AND name = ?")
+        con.execute(q, (server, name))
     con.commit()
     try:
-        call(con, "/api/my-list", {"task": name, "on": on})
+        call(con, "/api/my-list", {"task": name, "on": on}, server=server)
     except ServerError:
         pass
 
 
 def sync_list(con, every=60):
-    """At a session start: install what the member added on the site, remove what they took off it.
-    Only items this computer once saw on the list are removed, so a task installed here while offline stays
-    (and is added to the list). -> the notices it wrote."""
+    """At a session start, for each connected server: install what the member added on its site, remove what
+    they took off it. Only items this computer once saw on the list are removed, so a task installed here while
+    offline stays (and is added to the list). -> the notices it wrote."""
     ensure(con)
-    if not meta(con, "token") or not (os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")):
-        return []
-    last = float(meta(con, "list_synced") or 0)
+    notices = []
+    for server, url in connected(con):
+        notices += _sync_list_of(con, server, url, every)
+    return notices
+
+
+def _sync_list_of(con, server, url, every):
+    at = "" if server is None else f"@{server}"
+    last = float(meta(con, "list_synced" + at) or 0)
     if db.now() - last < every:
         return []
     try:
-        wanted = set(call(con, "/api/my-list")["tasks"])
+        wanted = set(call(con, "/api/my-list", server=server)["tasks"])
     except ServerError:
         return []
-    meta(con, "list_synced", str(db.now()))
-    seen = {r["name"] for r in con.execute("SELECT name FROM commons_list")}
-    here = {r["name"] for r in con.execute("SELECT name FROM commons_tasks")}
+    meta(con, "list_synced" + at, str(db.now()))
+    if server is None:
+        seen = {r["name"] for r in con.execute("SELECT name FROM commons_list")}
+    else:
+        seen = {r["name"] for r in con.execute("SELECT name FROM commons_list_at WHERE server = ?", (server,))}
+    here = {r["name"] for r in con.execute("SELECT name FROM commons_tasks WHERE server IS ?", (server,))}
+    covered = {c[1] for c in (installed_copy_of(r) for r in con.execute("SELECT * FROM commons_tasks").fetchall())
+               if c and place(c[0]) == place(url)}        # served here by another server's copy of it
     notices = []
-    for name in sorted(here - wanted - seen):           # installed here, never on the list: put it there
+    for name in sorted(wanted & covered - here):
+        here.add(name)
+        wanted.discard(name)                               # kept on the site's list, never installed twice
+        seen.discard(name)
+    for name in sorted(here - wanted - seen - covered):  # installed here, never on the list: put it there
         tell_list(con, name, True)
         wanted.add(name)
-    for name in sorted((seen - wanted) & here):
+    for name in sorted((seen - wanted) & here - covered):
         uninstall(con, name)
         notices.append(f"Removed {name}, as you asked on the commons site.")
     for name in sorted(wanted - here):
         try:
-            install(con, name, accept_counting=True)
+            if install(con, name, accept_counting=True, server=server, lookalikes="note") is None:
+                continue                                   # another server's copy serves it
             notices.append(f"Added {name}, as you asked on the commons site. Read it with "
                            f"`musain commons use {name}`.")
         except Clash as clash:
-            if not meta(con, f"clash:{name}"):              # say it once, not at every session start
-                meta(con, f"clash:{name}", "1")
+            if not meta(con, f"clash:{name}{at}"):          # say it once, not at every session start
+                meta(con, f"clash:{name}{at}", "1")
                 notices.append(f"Not added: {clash}.")
         except ServerError:
             continue
-    con.execute("DELETE FROM commons_list")
-    con.executemany("INSERT OR IGNORE INTO commons_list (name) VALUES (?)", [(n,) for n in wanted])
+    if server is None:
+        con.execute("DELETE FROM commons_list")
+        con.executemany("INSERT OR IGNORE INTO commons_list (name) VALUES (?)", [(n,) for n in wanted])
+    else:
+        con.execute("DELETE FROM commons_list_at WHERE server = ?", (server,))
+        con.executemany("INSERT OR IGNORE INTO commons_list_at (server, name) VALUES (?, ?)",
+                        [(server, n) for n in wanted])
     for text in notices:
         con.execute("INSERT INTO commons_notices (text) VALUES (?)", (text,))
     con.commit()
@@ -728,36 +1091,41 @@ def sync_list(con, every=60):
 
 
 def sync_waiting(con, every=60, remind=86400):
-    """At a session start, for an admin: say how many tasks and skills wait for their review on the site. Said
-    when something new arrived since they were last told, and once a day while anything waits. -> the notice or
-    None. Members who administer nothing get an empty list from the server and hear nothing."""
+    """At a session start, for an admin: say how many tasks and skills wait for their review on each site. Said
+    when something new arrived since they were last told, and once a day while anything waits. -> the last notice
+    or None. Members who administer nothing get an empty list from the server and hear nothing."""
     ensure(con)
-    url = os.environ.get("MUSAIN_COMMONS_URL") or meta(con, "url")
-    if not meta(con, "token") or not url:
-        return None
+    said = None
+    for server, url in connected(con):
+        said = _sync_waiting_of(con, server, url, every, remind) or said
+    return said
+
+
+def _sync_waiting_of(con, server, url, every, remind):
+    at = "" if server is None else f"@{server}"
     now = db.now()
-    if now - float(meta(con, "waiting_checked") or 0) < every:
+    if now - float(meta(con, "waiting_checked" + at) or 0) < every:
         return None
     try:
-        if not has(con, "waiting"):
+        if not has(con, "waiting", server):
             return None
-        got = call(con, "/api/waiting")
+        got = call(con, "/api/waiting", server=server)
     except ServerError:
         return None
-    meta(con, "waiting_checked", str(now))
+    meta(con, "waiting_checked" + at, str(now))
     items = sorted(f"{x['task']}/{x.get('skill') or ''}" for x in got.get("review") or [])
-    told = set(json.loads(meta(con, "waiting_told") or "[]"))
+    told = set(json.loads(meta(con, "waiting_told" + at) or "[]"))
     fresh = [i for i in items if i not in told]
-    if not items or (not fresh and now - float(meta(con, "waiting_told_at") or 0) < remind):
-        meta(con, "waiting_told", json.dumps(items))
+    if not items or (not fresh and now - float(meta(con, "waiting_told_at" + at) or 0) < remind):
+        meta(con, "waiting_told" + at, json.dumps(items))
         con.commit()
         return None
     n, tasks = len(items), sorted({i.split("/")[0] for i in items})
     text = (f"{n} task{'s or skills' if n != 1 else ' or skill'} wait{'' if n != 1 else 's'} for your review on the "
             f"commons site ({', '.join(tasks[:5])}{', ...' if len(tasks) > 5 else ''}): {url.rstrip('/')}/review. "
             "Try a skill's programs first with `musain commons review <task>`.")
-    meta(con, "waiting_told", json.dumps(items))
-    meta(con, "waiting_told_at", str(now))
+    meta(con, "waiting_told" + at, json.dumps(items))
+    meta(con, "waiting_told_at" + at, str(now))
     con.execute("INSERT INTO commons_notices (text) VALUES (?)", (text,))
     con.commit()
     return text
@@ -932,10 +1300,10 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
     built = []
     for session, name, a, loaded, first in sessions_in_scope(con, db.now() - days * 86400, after_id):
         sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (name,)).fetchone()
-        who = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?",
-                          (sk["community"] if sk else PUBLIC,)).fetchone()
+        who = task_pseudonym(con, name)
         if not sk or not who:
             continue
+        who = {"pseudonym": who}
         spec = json.loads(a["spec"])
         if not is_accepted(con, name, spec):
             continue                                     # nothing is counted before the member accepts
@@ -943,7 +1311,7 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
         corr = con.execute("SELECT counts FROM commons_corrections WHERE session = ? AND task = ?",
                            (session, name)).fetchone()
         last_id = con.execute("SELECT MAX(id) FROM session_log WHERE session = ?", (session,)).fetchone()[0]
-        source = hashlib.sha256(json.dumps([last_id, a["assignment_id"], a["skill"], a["spec"], loaded, first,
+        source = hashlib.sha256(json.dumps([last_id, server_id(a), a["skill"], a["spec"], loaded, first,
                                             corr["counts"] if corr else None, sorted(p.name for p in packs)],
                                            default=str).encode()).hexdigest()
         same = con.execute("SELECT r.body FROM commons_built b JOIN commons_reports r USING (report_id)"
@@ -962,7 +1330,7 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
             "format": FORMAT,
             "report_id": report_id,
             "pseudonym": who["pseudonym"], "task": name, "skill": a["skill"],
-            "assignment_id": a["assignment_id"],
+            "assignment_id": server_id(a),
             "day": datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%Y-%m-%d"),
             "tool": tools[0] if tools else "unknown", "model": models[-1] if models else "",
             "model_group": model_group(models[-1] if models else None), "loaded": bool(loaded),
@@ -978,8 +1346,8 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
         old = con.execute("SELECT * FROM commons_reports WHERE report_id = ?", (body["report_id"],)).fetchone()
         text = json.dumps(body)
         if old is None:
-            con.execute("INSERT INTO commons_reports (report_id, session, task, body) VALUES (?,?,?,?)",
-                        (body["report_id"], session, name, text))
+            con.execute("INSERT INTO commons_reports (report_id, session, task, body, server) VALUES (?,?,?,?,?)",
+                        (body["report_id"], session, name, text, sk["server"]))
         elif old["body"] != text:
             con.execute("UPDATE commons_reports SET body = ? WHERE report_id = ?", (text, body["report_id"]))
         con.execute("INSERT OR REPLACE INTO commons_built VALUES (?, ?)", (report_id, source))
@@ -988,21 +1356,24 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
     return built
 
 
-def pending(con):
-    """Reports never sent, or changed since they were sent (a late metric)."""
+def pending(con, with_server=False):
+    """Reports never sent, or changed since they were sent (a late metric). with_server: [(server, body)]."""
     ensure(con)
-    return [json.loads(r["body"]) for r in con.execute("SELECT * FROM commons_reports ORDER BY rowid")
+    rows = [r for r in con.execute("SELECT * FROM commons_reports ORDER BY rowid")
             if hashlib.sha256(r["body"].encode()).hexdigest() != r["sent_hash"]]
+    if with_server:
+        return [(r["server"], json.loads(r["body"])) for r in rows]
+    return [json.loads(r["body"]) for r in rows]
 
 
 BATCH = 50                                           # reports per request
 
 
-def _send_one(con, body):
+def _send_one(con, body, server=None):
     """One report on its own: for a server without /api/reports, or one the batch refused. -> answer or None"""
     for b in (body, {k: v for k, v in body.items() if k not in OPTIONAL_FIELDS}):
         try:
-            return call(con, "/api/report", b)
+            return call(con, "/api/report", b, server=server)
         except ServerError as exc:
             if b is not body or not any(f in str(exc) for f in OPTIONAL_FIELDS):
                 return None                              # else: a server from before the fields, try without
@@ -1017,13 +1388,17 @@ def automatic_tasks(con):
 
 
 def send(con, only=None):
-    """Send every pending report (or only those of the tasks in `only`), BATCH to a request. -> (sent, failed)"""
+    """Send every pending report (or only those of the tasks in `only`), BATCH to a request, each to the server
+    of its task and only there. -> (sent, failed)"""
     sent = failed = 0
-    todo = [b for b in pending(con) if only is None or b["task"] in only]
-    for i in range(0, len(todo), BATCH):
-        chunk = todo[i:i + BATCH]
+    by_server = {}
+    for srv, b in pending(con, with_server=True):
+        if only is None or b["task"] in only:
+            by_server.setdefault(srv, []).append(b)
+    chunks = [(srv, bs[i:i + BATCH]) for srv, bs in by_server.items() for i in range(0, len(bs), BATCH)]
+    for server, chunk in chunks:
         try:
-            answers = call(con, "/api/reports", {"reports": chunk})["results"]
+            answers = call(con, "/api/reports", {"reports": chunk}, server=server)["results"]
         except ServerError as exc:
             if "not found" not in str(exc):
                 failed += len(chunk)
@@ -1031,7 +1406,7 @@ def send(con, only=None):
             answers = [None] * len(chunk)                # a server from before batches: one by one
         for body, got in zip(chunk, answers):
             if got is None or "error" in got:
-                got = _send_one(con, body)
+                got = _send_one(con, body, server)
             if got is None:
                 failed += 1
                 continue
@@ -1247,10 +1622,8 @@ def sentence_batches(con):
     out = []
     for task in [r["task"] for r in con.execute(
             "SELECT DISTINCT task FROM commons_sentences WHERE status = 'approved' AND sent_ts IS NULL")]:
-        sk = con.execute("SELECT * FROM commons_tasks WHERE name = ?", (task,)).fetchone()
-        who = con.execute("SELECT pseudonym FROM commons_pseudonyms WHERE community = ?",
-                          (sk["community"] if sk else PUBLIC,)).fetchone()
-        if not sk or not who:
+        who = task_pseudonym(con, task)
+        if not who:
             continue
         rows = con.execute("SELECT * FROM commons_sentences WHERE task = ? AND status = 'approved' AND sent_ts IS NULL"
                            " ORDER BY id LIMIT 30", (task,)).fetchall()
@@ -1260,7 +1633,7 @@ def sentence_batches(con):
                               (r["session"], task)).fetchone()
             b = json.loads(rep["body"]) if rep else {}
             items.append({"text": r["text"], "skill": b.get("skill", ""), "model_group": b.get("model_group", "unknown")})
-        out.append(([r["id"] for r in rows], {"pseudonym": who["pseudonym"], "task": task, "sentences": items}))
+        out.append(([r["id"] for r in rows], {"pseudonym": who, "task": task, "sentences": items}))
     return out
 
 
@@ -1269,7 +1642,7 @@ def send_sentences(con):
     n = 0
     for ids, body in sentence_batches(con):
         try:
-            call(con, "/api/sentences", body)
+            call(con, "/api/sentences", body, server=task_server(con, body["task"]))
         except ServerError:
             continue
         con.execute(f"UPDATE commons_sentences SET status = 'sent', sent_ts = ? WHERE id IN ({','.join('?' * len(ids))})",
@@ -1330,11 +1703,10 @@ def build_trace(con, session, name, a, first, packs=None):
             answers[-1][1] = e["text"]
     if request is None or not answers:
         return None
-    who = con.execute("SELECT p.pseudonym FROM commons_tasks s JOIN commons_pseudonyms p ON p.community = s.community"
-                      " WHERE s.name = ?", (name,)).fetchone()
+    who = task_pseudonym(con, name)
     kept = answers[-1][0] if answers[-1][1] is None else None
-    return {"trace_id": hashlib.sha256(f"{who['pseudonym']}\0{session}\0{name}\0trace".encode()).hexdigest()[:32],
-            "pseudonym": who["pseudonym"], "task": name, "skill": a["skill"], "ts": first, "request": request,
+    return {"trace_id": hashlib.sha256(f"{who}\0{session}\0{name}\0trace".encode()).hexdigest()[:32],
+            "pseudonym": who, "task": name, "skill": a["skill"], "ts": first, "request": request,
             "kept": kept, "refused": [{"answer": t, "objection": o} for t, o in answers if o is not None]}
 
 
@@ -1352,7 +1724,7 @@ def send_traces(con, packs=None, days=REBUILD_DAYS):
         if trace is None:
             continue
         try:
-            call(con, "/api/trace", trace)
+            call(con, "/api/trace", trace, server=task_server(con, name))
             sent += 1
         except ServerError:
             failed += 1
@@ -1363,13 +1735,18 @@ def send_traces(con, packs=None, days=REBUILD_DAYS):
 
 USAGE = """musain commons <command>
 
-login <url>            connect this computer to a commons server (confirm in your browser)
+login <url>            connect this computer to a commons server (confirm in your browser). Connecting to a
+                       second server (your organisation's own) keeps the first: tasks from both can be installed
 join <url> <token>     connect with a token made on the website (My page)
-install <task>         install a task from the commons (its skills are served by the server, one per week);
-                       shows what its area counts and asks you to accept (--yes accepts without asking)
+servers                the servers this computer is connected to
+logout <url>           disconnect from a server; its tasks are removed from this computer
+install <task> [--server URL]
+                       install a task from the commons (its skills are served by the server, one per week);
+                       shows what its area counts and asks you to accept (--yes accepts without asking).
+                       A task that looks like one you have asks first (--anyway installs it without asking)
 accept <task>          show what the task's area counts now, and accept it
 install --collection <name>     install every task of a collection; tasks added to it later arrive too
-publish <folder> [--area A] [--language L] [--kind K] [--community C] [--note N] [--anonymous]
+publish <folder> [--area A] [--language L] [--kind K] [--community C] [--note N] [--anonymous] [--server URL]
                        share a folder (its SKILL.md and the files beside it): a new task when --area is given,
                        else a new skill for the task with the folder's name. Kinds: skill, standard, examples,
                        check. A new task needs its language (en, fr, ...): --language, or language: in SKILL.md
@@ -1382,7 +1759,7 @@ review <task> [skill] [--no-container] [--keep]
                        (Docker, no network); shows what their programs try when they start
 search <words>         find tasks by name, tags, description or text
 collections            the collections you can see
-list                   tasks you can see on the server
+list                   tasks you can see on each server
 status                 installed tasks, the skill you have now and until when
 use <task>             print the skill you have now
 preview                print exactly what would be sent
@@ -1395,11 +1772,33 @@ approve <n>|all        share a waiting sentence (or all of them); `musain settin
                        approves new ones without asking
 decline <n>|all        never share it
 edit <n> <sentence>    rewrite a sentence in your words; it is checked again, then approved
-delete                 remove everything you sent from the server
+delete                 remove everything you sent from every server
 forget                 erase the provenance log on this computer (which sessions used what others produced)
 backup on|off|now      keep an encrypted copy of that log on the server (you keep the key)
 restore CODE           bring the log back on a new or second computer, from your recovery code
 """
+
+
+def each_server(con, path):
+    """The answer of every connected server to one GET -> [(prefix naming the server when there are several, answer)].
+    A server that cannot be reached is left out when another one answers."""
+    places = connected(con) or [(None, primary(con))]
+    out, failed = [], None
+    for server, url in places:
+        try:
+            out.append((f"[{host(url)}] " if len(places) > 1 else "", call(con, path, server=server)))
+        except ServerError as e:
+            failed = e
+    if not out and failed:
+        raise failed
+    return out
+
+
+def pick_server(con, url):
+    try:
+        return server_named(con, safe_url(url))
+    except KeyError:
+        raise ServerError(f"this computer is not connected to {url}: musain commons login {url}")
 
 
 def ask_to_count(name, lines, out, yes=False, ask=None):
@@ -1429,8 +1828,20 @@ def cli(con, argv, out=None):
             name = login(con, rest[0], out)
             print(f"Connected as {name}. Next: musain commons list, then musain commons install <task>.",
                   file=out)
+            if len(connected(con)) > 1:
+                print("This computer is connected to " + " and ".join(host(u) for _, u in connected(con))
+                      + ". Each task you install keeps its own server.", file=out)
         elif cmd == "join" and len(rest) == 2:
             print(f"Connected. Your pseudonym on the public commons is {join(con, rest[0], rest[1])}.", file=out)
+        elif cmd == "servers":
+            for server, url in connected(con):
+                n = con.execute("SELECT COUNT(*) FROM commons_tasks WHERE server IS ?", (server,)).fetchone()[0]
+                print(f"{url}  ({n} task{'s' if n != 1 else ''} installed)", file=out)
+            if not connected(con):
+                print("Not connected: musain commons login <server address>", file=out)
+        elif cmd == "logout" and len(rest) == 1:
+            gone = logout(con, rest[0])
+            print(f"Disconnected from {rest[0]}" + (f" and removed {', '.join(gone)}." if gone else "."), file=out)
         elif cmd == "accept" and len(rest) == 1:
             lines = counted(con, rest[0])
             if lines is None:
@@ -1451,12 +1862,15 @@ def cli(con, argv, out=None):
             print(f"Removed the collection {rest[1]}" + (f" and {', '.join(gone)}." if gone else "."), file=out)
         elif cmd == "search" and rest:
             q = urllib.parse.quote(" ".join(rest))
-            for s in call(con, f"/api/search?q={q}")["tasks"][:20]:
-                tags = " ".join("#" + t for t in s.get("tags") or [])
-                print(f"{s['name']}  {tags}  {s['description']}", file=out)
+            for where, got in each_server(con, f"/api/search?q={q}"):
+                for s in got["tasks"][:20]:
+                    tags = " ".join("#" + t for t in s.get("tags") or [])
+                    print(f"{where}{s['name']}  {tags}  {s['description']}", file=out)
         elif cmd == "collections":
-            for c in call(con, "/api/collections")["collections"]:
-                print(f"{c['name']}  {c['title']}  ({len(c['tasks'])} tasks: {', '.join(c['tasks'])})", file=out)
+            for where, got in each_server(con, "/api/collections"):
+                for c in got["collections"]:
+                    print(f"{where}{c['name']}  {c['title']}  ({len(c['tasks'])} tasks: {', '.join(c['tasks'])})",
+                          file=out)
         elif cmd == "runner" and "--token" in rest:
             from . import runner
             pairs = [r for r in rest if r not in ("--once", "--keep")]
@@ -1475,8 +1889,20 @@ def cli(con, argv, out=None):
             container = False if "--no-container" in rest else None
             keep = "--keep" in rest
             rest = [r for r in rest if r not in ("--no-container", "--keep")]
-            need_feature(con, "review-files", "Trying a skill's programs")
-            got = call(con, f"/api/review/{rest[0]}" + (f"?skill={rest[1]}" if len(rest) > 1 else ""))
+            path = f"/api/review/{rest[0]}" + (f"?skill={rest[1]}" if len(rest) > 1 else "")
+            got = None
+            for server, _ in connected(con):               # the server where it waits for review
+                if not has(con, "review-files", server):
+                    continue
+                try:
+                    got = call(con, path, server=server)
+                    break
+                except ServerError as e:
+                    if e.code != 404:
+                        raise
+            if got is None:
+                need_feature(con, "review-files", "Trying a skill's programs")
+                got = call(con, path)
             if not got["skills"]:
                 print(f"No skill of {rest[0]} waits for review.", file=out)
                 return 0
@@ -1494,12 +1920,13 @@ def cli(con, argv, out=None):
             anonymous = "--anonymous" in rest
             rest = [r for r in rest if r != "--anonymous"]
             opts = dict(zip(rest[1::2], rest[2::2]))
-            unknown = set(opts) - {"--area", "--kind", "--community", "--note", "--language"}
+            unknown = set(opts) - {"--area", "--kind", "--community", "--note", "--language", "--server"}
             if unknown or len(rest) % 2 == 0:
                 print(USAGE, file=out)
                 return 2
             got = publish(con, rest[0], opts.get("--area"), opts.get("--kind"), opts.get("--community"),
-                          opts.get("--note", ""), opts.get("--language"), anonymous)
+                          opts.get("--note", ""), opts.get("--language"), anonymous,
+                          server=pick_server(con, opts["--server"]) if "--server" in opts else None)
             said = {"active": "It is served now.", "pending": "It waits for an admin's review.",
                     "rejected": "It was refused."}.get(got["status"], got["status"])
             print(f"Published {got['task']}, skill {got['skill'][:6]}. {said}", file=out)
@@ -1507,10 +1934,25 @@ def cli(con, argv, out=None):
                 print(f"  {finding['level']}: {finding['what']} ({finding['where']})", file=out)
             return 1 if got["status"] == "rejected" else 0
         elif cmd == "install" and rest:
-            yes = "--yes" in rest
-            rest = [r for r in rest if r != "--yes"]
-            folder = install(con, rest[0], rest[2] if len(rest) == 3 and rest[1] == "--dir" else None,
-                             accept_counting=False)
+            yes, anyway = "--yes" in rest, "--anyway" in rest
+            rest = [r for r in rest if r not in ("--yes", "--anyway")]
+            opts = dict(zip(rest[1::2], rest[2::2]))
+            server = pick_server(con, opts["--server"]) if "--server" in opts else "any"
+            try:
+                folder = install(con, rest[0], opts.get("--dir"), accept_counting=False, server=server,
+                                 lookalikes="ignore" if anyway else "ask")
+            except Lookalike as like:
+                print(f"{like}.", file=out)
+                if not sys.stdin.isatty() or input("Install it anyway? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print("Not installed. To install it anyway: "
+                          f"musain commons install {rest[0]} --anyway", file=out)
+                    return 1
+                folder = install(con, rest[0], opts.get("--dir"), accept_counting=False, server=server,
+                                 lookalikes="ignore")
+            if folder is None:
+                print(f"Not installed: a copy of {rest[0]} you already have serves it, from its own community.",
+                      file=out)
+                return 0
             if ask_to_count(rest[0], counted(con, rest[0]), out, yes):
                 accept(con, rest[0])
             where = folder if isinstance(folder, Path) else " and ".join(str(f) for f in folder)
@@ -1521,14 +1963,17 @@ def cli(con, argv, out=None):
             uninstall(con, rest[0])
             print(f"Removed {rest[0]}.", file=out)
         elif cmd == "list":
-            for s in call(con, "/api/tasks")["tasks"]:
-                print(f"{s['name']}  [{s['area']}, {s['label']}, {s['skills']} skills]  {s['description']}",
-                      file=out)
+            for where, got in each_server(con, "/api/tasks"):
+                for s in got["tasks"]:
+                    print(f"{where}{s['name']}  [{s['area']}, {s['label']}, {s['skills']} skills]  {s['description']}",
+                          file=out)
         elif cmd == "status":
-            for s in con.execute("SELECT name FROM commons_tasks ORDER BY name").fetchall():
+            several = len(connected(con)) > 1
+            for s in con.execute("SELECT name, server FROM commons_tasks ORDER BY name").fetchall():
                 a = refresh(con, s["name"])
                 until = datetime.datetime.fromtimestamp(a["end"]).strftime("%Y-%m-%d") if a else "?"
                 print(f"{s['name']}: skill {a['skill'][:6] if a else '?'} until {until}"
+                      + (f", from {host(url_of(con, s['server']))}" if several else "")
                       + (f" ({a['note']})" if a and a["note"] else ""), file=out)
             for line in notices(con):
                 print(line, file=out)
@@ -1628,10 +2073,10 @@ def cli(con, argv, out=None):
             n = provenance.forget(con)
             print(f"Erased the provenance log on this computer ({n} sessions).", file=out)
         elif cmd == "delete":
-            got = call(con, "/api/delete", {})
+            n = sum(call(con, "/api/delete", {}, server=server).get("deleted", 0) for server, _ in connected(con))
             con.execute("UPDATE commons_reports SET sent_hash = NULL, sent_ts = NULL")
             con.commit()
-            print(f"Deleted {got.get('deleted', 0)} reports from the server.", file=out)
+            print(f"Deleted {n} reports from the server" + ("s." if len(connected(con)) > 1 else "."), file=out)
         else:
             print(USAGE, file=out)
             return 0 if cmd == "help" else 2
