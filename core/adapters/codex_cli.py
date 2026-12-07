@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from musain import hookio, records  # noqa: E402
+from musain import hookio  # noqa: E402
 
 TOOL = "codex_cli"
 
@@ -27,20 +27,20 @@ def to_records(payload):
     if isinstance(payload.get("model"), str) and payload["model"]:
         common["model"] = payload["model"]
     if event == "SessionStart":
-        return [records.make("session_start", source=payload.get("source"), **common)]
+        return [hookio.record("session_start", source=payload.get("source"), **common)]
     if event == "SessionEnd":
-        return [records.make("session_end", **common)]
+        return [hookio.record("session_end", **common)]
     if event == "UserPromptSubmit":
-        return [records.make("prompt", text=payload.get("prompt") or "", **common)]
+        return [hookio.record("prompt", text=payload.get("prompt") or "", **common)]
     if event == "Stop":
-        return [records.make("turn_end", text=payload.get("last_assistant_message") or "", tool_outputs=[], **common)]
+        return [hookio.record("turn_end", text=payload.get("last_assistant_message") or "", tool_outputs=[], **common)]
     if event == "PostToolUse" and payload.get("tool_name") in ("Bash", "shell", "exec_command"):
         command = (payload.get("tool_input") or {}).get("command") or ""
         if isinstance(command, list):
             command = " ".join(map(str, command))
         output, code = hookio.response_text(payload.get("tool_response"))
-        out = [records.make("skill", folder=f, **common) for f in hookio.skill_folders(command, common["cwd"])]
-        return out + [records.make("shell", command=command, output=output, exit_code=code, **common)]
+        out = [hookio.record("skill", folder=f, **common) for f in hookio.skill_folders(command, common["cwd"])]
+        return out + [hookio.record("shell", command=command, output=output, exit_code=code, **common)]
     if event == "PostToolUse":
         return hookio.tool_records(payload.get("tool_name"), payload.get("tool_input"), common)
     return []

@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from musain import hookio, records  # noqa: E402
+from musain import hookio  # noqa: E402
 from musain.hookio import response_text, split_name  # noqa: E402,F401
 
 TOOL = "claude_code"
@@ -64,27 +64,27 @@ def to_record(payload):
     event = payload.get("hook_event_name")
     common = {"tool": TOOL, "session": payload.get("session_id"), "cwd": payload.get("cwd")}
     if event == "SessionStart":
-        return records.make("session_start", source=payload.get("source"), model=_model(payload.get("model")),
+        return hookio.record("session_start", source=payload.get("source"), model=_model(payload.get("model")),
                             **common)
     if event == "SessionEnd":
-        return records.make("session_end", **common)
+        return hookio.record("session_end", **common)
     if event == "UserPromptSubmit":
-        return records.make("prompt", text=payload.get("prompt") or "", **common)
+        return hookio.record("prompt", text=payload.get("prompt") or "", **common)
     if event == "Stop":
         text, outputs = this_turn(payload["transcript_path"]) if payload.get("transcript_path") else ("", [])
-        return records.make("turn_end", text=text, tool_outputs=outputs,
+        return hookio.record("turn_end", text=text, tool_outputs=outputs,
                             model=getattr(this_turn, "model", None) if payload.get("transcript_path") else None,
                             **common)
     if event == "PostToolUse":
         tool_input = payload.get("tool_input") or {}
         if payload.get("tool_name") == "Skill":
             plugin, name = split_name(tool_input.get("skill") or tool_input.get("command") or tool_input.get("name"))
-            return records.make("skill", plugin=plugin, name=name, **common)
+            return hookio.record("skill", plugin=plugin, name=name, **common)
         if payload.get("tool_name") == "Bash":
             output, code = response_text(payload.get("tool_response"))
-            return records.make("shell", command=tool_input.get("command") or "", output=output, exit_code=code,
+            return hookio.record("shell", command=tool_input.get("command") or "", output=output, exit_code=code,
                                 **common)
-        return records.make("tool", name=payload.get("tool_name") or "unknown",
+        return hookio.record("tool", name=payload.get("tool_name") or "unknown",
                             path=next((tool_input[k] for k in hookio.PATH_KEYS if isinstance(tool_input.get(k), str)),
                                       None),
                             edit=(payload.get("tool_name") or "").lower() in hookio.EDIT_NAMES, **common)

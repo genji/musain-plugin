@@ -9,8 +9,6 @@ from pathlib import Path
 
 from . import CORE_ROOT, packs as packs_mod, skills, store as db, versions
 
-AUTO_SEND_HOURS = 24
-
 
 def install_launcher():
     """Write <data>/bin/musain so skills in any pack, for any tool, can reach the core's commands (and

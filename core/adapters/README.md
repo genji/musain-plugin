@@ -1,6 +1,6 @@
 # Adapters
 
-An adapter turns one tool's hook events into the core's six records (`core/musain/records.py`).
+An adapter turns one tool's hook events into the core's six records (`core/musain/hookio.py`, `record`).
 Everything else (storage, packs, random versions, export) is shared. Shared code: `core/musain/hookio.py`.
 
 | Tool | File | Prompt | Skill loaded | Shell | Turn end | Packs from | Tested |

@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from musain import hookio, records  # noqa: E402
+from musain import hookio  # noqa: E402
 
 TOOL = "cursor"
 
@@ -30,20 +30,20 @@ def to_records(payload):
     if isinstance(payload.get("model"), str) and payload["model"]:
         common["model"] = payload["model"]
     if event == "sessionStart":
-        return [records.make("session_start", source=payload.get("composer_mode"), **common)]
+        return [hookio.record("session_start", source=payload.get("composer_mode"), **common)]
     if event == "sessionEnd":
-        return [records.make("session_end", **common)]
+        return [hookio.record("session_end", **common)]
     if event == "beforeSubmitPrompt":
-        return [records.make("prompt", text=payload.get("prompt") or "", **common)]
+        return [hookio.record("prompt", text=payload.get("prompt") or "", **common)]
     if event == "afterAgentResponse":
-        return [records.make("turn_end", text=payload.get("text") or "", tool_outputs=[], **common)]
+        return [hookio.record("turn_end", text=payload.get("text") or "", tool_outputs=[], **common)]
     if event == "afterShellExecution":
         output = payload.get("output") or ""
         code = payload.get("exit_code", payload.get("exitCode"))
-        return [records.make("shell", command=payload.get("command") or "", output=output, exit_code=code,
+        return [hookio.record("shell", command=payload.get("command") or "", output=output, exit_code=code,
                              **common)]
     if event == "afterFileEdit" and payload.get("file_path"):
-        return [records.make("tool", name="Write", path=payload["file_path"], edit=True, **common)]
+        return [hookio.record("tool", name="Write", path=payload["file_path"], edit=True, **common)]
     if event == "postToolUse":
         name = payload.get("tool_name") or "unknown"
         if name == "Shell":            # counted by afterShellExecution, which carries the output

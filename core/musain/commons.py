@@ -10,7 +10,8 @@ What happens on this computer:
   - For each session where a commons task was in use, one report is built from a fixed list of fields
     (see REPORT_FIELDS). `musain commons preview` prints exactly what would be sent.
   - Optionally, corrections the user made are sorted into the area's list by a prompt run on this
-    computer; only the counts go into the report.
+    computer; only the counts go into the report. The same call judges whether the session needed each
+    installed task it did not load; only true or false goes into the report (field "fits").
 """
 
 import datetime
@@ -32,9 +33,10 @@ from . import backup, kinds, provenance, store as db
 FORMAT = 1
 REPORT_FIELDS = ("format", "report_id", "pseudonym", "task", "skill", "assignment_id", "day", "tool", "model",
                  "model_group", "loaded", "metrics", "corrections", "upstream", "activity", "session_key")
-OPTIONAL_FIELDS = ("upstream", "activity", "session_key")      # a server from before these fields refuses them; send without
+OPTIONAL_FIELDS = ("upstream", "activity", "session_key", "community", "fits")      # a server from before these fields refuses them; send without
 PUBLIC = "public"
 TIMEOUT = 4
+UNREACHABLE = {}   # server address -> when this process last failed to reach it (see call)
 REBUILD_DAYS = 14          # reports of sessions this recent are rebuilt, so a late metric gets sent
 LOG_DAYS = 30              # the session log on this computer is pruned after this many days
 SHELL_KEEP = 4000
@@ -63,6 +65,9 @@ CREATE TABLE IF NOT EXISTS commons_servers (url TEXT PRIMARY KEY, token TEXT, ad
 CREATE TABLE IF NOT EXISTS commons_pseudonyms_at (server TEXT, community TEXT, pseudonym TEXT,
     PRIMARY KEY (server, community));
 CREATE TABLE IF NOT EXISTS commons_list_at (server TEXT, name TEXT, PRIMARY KEY (server, name));
+CREATE TABLE IF NOT EXISTS commons_folders (path TEXT PRIMARY KEY, community TEXT, server TEXT, title TEXT,
+    keep TEXT, off TEXT DEFAULT '[]', synced REAL);
+CREATE TABLE IF NOT EXISTS commons_fits (session TEXT, task TEXT, fits INTEGER, ts REAL, PRIMARY KEY (session, task));
 """
 # Columns added after the first version. commons_tasks.server and commons_collections.server: the address of the
 # server it came from, NULL for the first server this computer connected to (see connected). commons_tasks.copy_of:
@@ -208,7 +213,7 @@ def task_server(con, name):
     return r["server"] if r else None
 
 
-def call(con, path, body=None, timeout=TIMEOUT, server=None):
+def call(con, path, body=None, timeout=None, server=None):
     """A request to one server: the first one (server None) or the one at that address."""
     url = url_of(con, server)
     if server is None:
@@ -218,23 +223,36 @@ def call(con, path, body=None, timeout=TIMEOUT, server=None):
         token = r["token"] if r else None
     if not url:
         raise ServerError("not connected: run `musain commons login <server address>`")
+    return request(url, path, body, token, timeout)
+
+
+def request(url, path, body=None, token=None, timeout=None):
+    """GET (no body) or POST to a server, signed in with the token when there is one -> its JSON answer."""
+    if db.now() - UNREACHABLE.get(url, float("-inf")) < 60:
+        # A session start asks about every installed task: with a site that does not answer, each one waited
+        # TIMEOUT seconds and Claude Code waited 32 s for 6 tasks. One wait per minute is enough to know.
+        raise ServerError("the server could not be reached a moment ago")
+    headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
     req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                                 headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
             reason = json.loads(e.read().decode()).get("error")
         except Exception:
             reason = None
-        if e.code == 401:
+        if e.code == 401 and token:
             raise ServerError(f"this computer's sign-in expired or was revoked: run `musain commons login {url}`")
         err = ServerError(reason or f"the server answered {e.code}")
         err.code = e.code
         raise err
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError) as e:
+        UNREACHABLE[url] = db.now()
         raise ServerError(f"the server could not be reached ({e})")
+    except ValueError as e:
+        raise ServerError(f"the server's answer could not be read ({e})")
 
 
 FEATURES_EVERY = 86400   # ask the server what it answers at most once a day
@@ -307,18 +325,6 @@ def task_pseudonym(con, name):
     return known_pseudonym(con, sk["community"], sk["server"]) if sk else None
 
 
-def _post(url, path, body, timeout=10):
-    req = urllib.request.Request(url.rstrip("/") + path, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        raise ServerError(f"the server answered {e.code}")
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        raise ServerError(f"the server could not be reached ({e})")
-
-
 def login(con, url, out=None, open_browser=True, sleep=None, label=None):
     """Sign this computer in through the browser: the server shows a code, the person confirms it on the
     website, and the plugin collects a token (kept here, in the store, readable by this user only)."""
@@ -328,7 +334,7 @@ def login(con, url, out=None, open_browser=True, sleep=None, label=None):
     out = out or sys.stdout
     sleep = sleep or time.sleep
     url = safe_url(url)
-    start = _post(url, "/api/device/start", {"label": label or f"{platform.node() or 'computer'}"[:60]})
+    start = request(url, "/api/device/start", {"label": label or f"{platform.node() or 'computer'}"[:60]}, timeout=10)
     verify = start["verify_url"] if start["verify_url"].startswith("http") else url + start["verify_url"]
     print(f"Open {verify}\nand type the code {start['user_code']}. Waiting for you to confirm...",
           file=out, flush=True)
@@ -341,7 +347,7 @@ def login(con, url, out=None, open_browser=True, sleep=None, label=None):
     while waited < start["expires_in"]:
         sleep(start["interval"])
         waited += start["interval"]
-        got = _post(url, "/api/device/poll", {"device_code": start["device_code"]})
+        got = request(url, "/api/device/poll", {"device_code": start["device_code"]}, timeout=10)
         if got["status"] == "approved":
             join(con, url, got["token"])
             return got["account"]
@@ -472,14 +478,10 @@ FRONT_RX = re.compile(r"\A---\n.*?\n---\n", re.S)
 SKILL_NAME_RX = re.compile(r"[a-z0-9][a-z0-9-]{1,59}")
 
 
-# Where each tool reads personal skills. Codex, Cursor, Copilot and Gemini CLI all read ~/.agents/skills;
-# Claude Code reads ~/.claude/skills. (Cursor also reads ~/.claude/skills: it may list the skill twice.)
-TOOL_HOMES = {"claude_code": ".claude", "codex_cli": ".codex", "cursor": ".cursor", "copilot_cli": ".copilot",
-              "gemini_cli": ".gemini"}
-
-
 def skill_dirs(home=None):
-    """The skills folders to write an installed task into, for the tools present on this computer.
+    """The skills folders to write an installed task into, for the tools present on this computer. Codex, Cursor,
+    Copilot and Gemini CLI all read ~/.agents/skills; Claude Code reads ~/.claude/skills (Cursor also reads it:
+    it may list the skill twice).
     MUSAIN_SKILL_DIRS (folders separated by the path separator) replaces the choice."""
     given = os.environ.get("MUSAIN_SKILL_DIRS")
     if given:
@@ -537,7 +539,7 @@ def write_task(con, name):
     files = spec.get("files") or {}
     if key not in kinds.KINDS or kinds.check_files(key, files):
         return None                       # never trust the server with paths: the same rules as at upload
-    description = " ".join(str(sk["description"] or "").split())[:1000]
+    description = " ".join(str(sk["description"] or "").split())[:1024]
     head = f"---\nname: {name}\ndescription: {json.dumps(description)}\n"   # a quoted string, whatever it holds
     main = head + "---\n\n" + FRONT_RX.sub("", a["text"]).strip() + "\n"
     folders = folders_of(sk)
@@ -850,7 +852,7 @@ def install(con, name, skills_dir=None, accept_counting=True, server="any", look
         if lookalikes == "ask":
             raise Lookalike(said)
         if lookalikes == "note":
-            lookalike_note = said + f". To keep one, run `musain commons uninstall <name>` for the other."
+            lookalike_note = said + ". To keep one, run `musain commons uninstall <name>` for the other."
     if how == "replace":
         remove_here(con, other)                         # the copy serves in its place; the site's list keeps it
     community = s["label"].split(":", 1)[1] if s["label"].startswith("community:") else PUBLIC
@@ -1169,6 +1171,7 @@ def on_record(con, record):
     computer connected to a commons syncs the member's list (what they added or removed on the site)."""
     if record["kind"] == "session_start":
         sync_list(con)
+        sync_folders(con)
         sync_waiting(con)
     if record["kind"] == "session_end" and meta(con, "token") and backup.due(con, db.now()):
         backup_in_background()
@@ -1177,12 +1180,16 @@ def on_record(con, record):
     kind, sid = record["kind"], record.get("session")
     keep = None
     if kind == "session_start":
-        keep = {"tool": record["tool"], "source": record.get("source")}
+        keep = {"tool": record["tool"], "source": record.get("source"), "cwd": record.get("cwd")}   # never sent
         for s in con.execute("SELECT name FROM commons_tasks").fetchall():
             refresh(con, s["name"], check=True)
         sync_collections(con)
     elif kind == "prompt":
         keep = {"text": record.get("text") or ""}
+        typed = typed_task(con, keep["text"])
+        if typed:       # Claude Code runs a typed /name without a Skill call: count it as loaded here
+            con.execute("INSERT INTO session_log (ts, session, kind, data) VALUES (?,?,?,?)",
+                        (record["ts"], sid, "skill", json.dumps({"skill": typed, "typed": True})))
     elif kind == "turn_end":
         keep = {"text": record.get("text") or ""}
     elif kind == "skill":
@@ -1216,6 +1223,17 @@ def on_record(con, record):
             send(con, only=automatic_tasks(con))
         if kind == "session_end" and db.setting(con, "sort_corrections"):
             sort_in_background(sid)
+
+
+TYPED_RX = re.compile(r"\s*/(?:[A-Za-z0-9_.-]+:)?([a-z0-9][a-z0-9-]*)(?=\s|$)")
+
+
+def typed_task(con, text):
+    """The installed task that a request starting with `/name` (or `/plugin:name`) runs, or None."""
+    m = TYPED_RX.match(text or "")
+    if m and con.execute("SELECT 1 FROM commons_tasks WHERE name = ?", (m.group(1),)).fetchone():
+        return m.group(1)
+    return None
 
 
 def build_recent(con):
@@ -1280,9 +1298,11 @@ def sessions_in_scope(con, since_ts, after_id=0):
     for r in con.execute("SELECT session, MIN(ts) ts FROM session_log WHERE kind = 'session_start' AND ts >= ?"
                          " AND session IN (SELECT session FROM session_log WHERE id > ?) GROUP BY session ORDER BY ts",
                          (since_ts, after_id)):
+        folder = session_folder(con, r["session"])
+        off = set(json.loads(folder["off"] or "[]")) if folder else set()   # hidden in that folder: not in it
         for name, since in sorted(installed.items()):
             a = current(con, name, r["ts"])
-            if a is None or r["ts"] < since - CLOCK_SLACK:
+            if a is None or r["ts"] < since - CLOCK_SLACK or name in off:
                 continue
             where = holder(con, name, a)                   # the folder the assistant loads it from
             loaded = (r["session"], where) in loads
@@ -1311,8 +1331,12 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
         corr = con.execute("SELECT counts FROM commons_corrections WHERE session = ? AND task = ?",
                            (session, name)).fetchone()
         last_id = con.execute("SELECT MAX(id) FROM session_log WHERE session = ?", (session,)).fetchone()[0]
+        folder = session_folder(con, session)
+        counts_for = folder["community"] if folder and folder["server"] == sk["server"] else None
+        fits = session_fits(con, session, name, loaded)
         source = hashlib.sha256(json.dumps([last_id, server_id(a), a["skill"], a["spec"], loaded, first,
-                                            corr["counts"] if corr else None, sorted(p.name for p in packs)],
+                                            corr["counts"] if corr else None, sorted(p.name for p in packs),
+                                            counts_for, fits],
                                            default=str).encode()).hexdigest()
         same = con.execute("SELECT r.body FROM commons_built b JOIN commons_reports r USING (report_id)"
                            " WHERE b.report_id = ? AND b.source = ?", (report_id, source)).fetchone()
@@ -1343,6 +1367,10 @@ def build_reports(con, packs=None, days=REBUILD_DAYS, after_id=0):
             "session_key": hashlib.sha256(f"musain-session\0{session}".encode()).hexdigest()[:24],
         }
         assert tuple(body) == REPORT_FIELDS
+        if fits is not None:
+            body["fits"] = fits                            # did the session need the task (see judge_fit)
+        if counts_for and has(con, "folder-community", sk["server"]):
+            body["community"] = counts_for                 # the session ran in a folder set to this community
         old = con.execute("SELECT * FROM commons_reports WHERE report_id = ?", (body["report_id"],)).fetchone()
         text = json.dumps(body)
         if old is None:
@@ -1673,6 +1701,74 @@ def sort_session(con, session, runner=_run_model):
     return done
 
 
+# ---------- did the session need the task? ----------
+# A report is written for every session and every installed task, so a coding session counts as a session where
+# a writing task "did not load". Whether the session needed the task is judged here, by the same model call as the
+# sorting of corrections (so only with sort_corrections on), from the session's first requests. Only true or false
+# leaves the computer.
+
+FIT_PROMPT = """Below are the first requests a user made to an AI assistant in one session, then a list of tasks, each
+with a description of when its skill is meant to be used.
+Which tasks would the skill have helped with in this session? A task fits when the requests ask for the job its
+description names, even in other words. Sharing a topic or a word is not enough.
+Answer with JSON only: the list of names of the tasks that fit, for example ["task-a"]. Answer [] when none fits.
+
+Tasks:
+{tasks}
+
+Requests:
+{requests}"""
+
+
+def fit_prompt(requests, tasks):
+    listed = "\n".join(f"- {name}: {' '.join((d or '').split())}" for name, d in sorted(tasks.items()))
+    asked = "\n\n".join(f"USER: {r[:2000]}" for r in requests)
+    return FIT_PROMPT.format(tasks=listed, requests=asked)
+
+
+def parse_fit(text, names):
+    m = re.search(r"\[.*?\]", text or "", re.S)
+    try:
+        items = json.loads(m.group(0)) if m else None
+    except ValueError:
+        items = None
+    if not isinstance(items, list):
+        return None                                      # no answer: leave the session unjudged
+    return {x for x in items if isinstance(x, str) and x in names}
+
+
+def judge_fit(con, session, runner=_run_model, first_requests=3):
+    """Judge, for each installed task the session did not load, whether its first requests needed it. One model
+    call per session. -> {task: True or False}"""
+    ensure(con)
+    pending = {}
+    for sess, name, a, loaded, _ in sessions_in_scope(con, 0):
+        if sess != session or loaded or con.execute(
+                "SELECT 1 FROM commons_fits WHERE session = ? AND task = ?", (session, name)).fetchone():
+            continue
+        row = con.execute("SELECT description FROM commons_tasks WHERE name = ?", (name,)).fetchone()
+        pending[name] = row["description"] if row else ""
+    requests = [e["text"] for e in log(con, session) if e["kind"] == "prompt" and e.get("text")][:first_requests]
+    if not pending or not requests:
+        return {}
+    fit = parse_fit(runner(fit_prompt(requests, pending)), set(pending))
+    if fit is None:
+        return {}
+    for name in pending:
+        con.execute("INSERT OR REPLACE INTO commons_fits VALUES (?,?,?,?)", (session, name, int(name in fit), db.now()))
+    con.commit()
+    return {name: name in fit for name in pending}
+
+
+def session_fits(con, session, name, loaded):
+    """For a session that did not load the task: True when judged to need it, False when judged not to. None when
+    unjudged, and for a loaded session (the server counts a loaded session as needing it)."""
+    if loaded:
+        return None
+    row = con.execute("SELECT fits FROM commons_fits WHERE session = ? AND task = ?", (session, name)).fetchone()
+    return None if row is None else bool(row["fits"])
+
+
 def sort_in_background(session):
     """Sorting takes a model call, so it runs detached from the session that just ended."""
     from . import CORE_ROOT
@@ -1762,6 +1858,10 @@ collections            the collections you can see
 list                   tasks you can see on each server
 status                 installed tasks, the skill you have now and until when
 use <task>             print the skill you have now
+folder [<community>|--none]
+                       set this folder (its git root) to one community you subscribed to: sessions here get
+                       only its tasks (and those you took one by one) and count for it. Without a name: show
+                       the setting. --none: every task again. Takes effect in the next session
 preview                print exactly what would be sent
 send                   send the pending reports
 traces                 send full traces to your organisation's own server (off unless you turned it on)
@@ -1979,6 +2079,8 @@ def cli(con, argv, out=None):
                 print(line, file=out)
         elif cmd == "use" and rest:
             return use(con, rest[0], out)
+        elif cmd == "folder" and len(rest) <= 1:
+            return folder_cli(con, rest[0] if rest else None, out)
         elif cmd == "preview":
             build_reports(con)
             todo = pending(con)
@@ -2014,6 +2116,8 @@ def cli(con, argv, out=None):
                 session = row["session"] if row else None
             for name, counts in (sort_session(con, session) if session else {}).items():
                 print(f"{name}: " + ", ".join(f"{k} {v}" for k, v in counts.items() if v), file=out)
+            for name, needed in (judge_fit(con, session) if session else {}).items():
+                print(f"{name}: {'needed' if needed else 'not needed'} in this session", file=out)
             build_reports(con)
             if db.setting(con, "auto_send_reports"):
                 send(con)
@@ -2083,4 +2187,157 @@ def cli(con, argv, out=None):
     except ServerError as e:
         print(f"Not done: {e}", file=out)
         return 1
+    return 0
+
+
+# ---------- a folder for one community (`musain commons folder <community>`) ----------
+#
+# Sessions in a folder set to a community get only the tasks it serves (its own and those of the communities above
+# it), plus the tasks the member took one by one, and their reports count for that community. The other installed
+# tasks are hidden there through Claude Code's skillOverrides ("off") in the folder's .claude/settings.local.json,
+# which Claude Code reads at the start of a session. Everything stays installed in ~/.claude/skills.
+
+SETTINGS_LOCAL = Path(".claude") / "settings.local.json"
+
+
+def folder_root(cwd=None):
+    return provenance.project_root(cwd or os.getcwd())
+
+
+def folder_of(con, cwd):
+    """The folder setting that covers cwd (the deepest one), or None."""
+    if not cwd:
+        return None
+    cwd, best = os.path.abspath(cwd), None
+    for r in con.execute("SELECT * FROM commons_folders").fetchall():
+        p = r["path"]
+        if (cwd == p or cwd.startswith(p.rstrip(os.sep) + os.sep)) and (best is None or len(p) > len(best["path"])):
+            best = r
+    return best
+
+
+def session_folder(con, session):
+    r = con.execute("SELECT data FROM session_log WHERE session = ? AND kind = 'session_start' ORDER BY id LIMIT 1",
+                    (session,)).fetchone()
+    return folder_of(con, json.loads(r["data"]).get("cwd")) if r else None
+
+
+def set_folder(con, community, cwd=None, server=None):
+    """Set the folder to a community. -> (the server's answer, the tasks hidden there)"""
+    ensure(con)
+    need_feature(con, "folder-community", "setting a folder to a community", server)
+    got = call(con, f"/api/community/{urllib.parse.quote(community)}/tasks", server=server)
+    root = folder_root(cwd)
+    old = con.execute("SELECT off FROM commons_folders WHERE path = ?", (root,)).fetchone()
+    con.execute("INSERT OR REPLACE INTO commons_folders (path, community, server, title, keep, off, synced)"
+                " VALUES (?,?,?,?,?,?,?)", (root, got["community"], server, got.get("title") or community,
+                                            json.dumps(sorted(set(got["tasks"]) | set(got.get("singles") or []))),
+                                            old["off"] if old else "[]", db.now()))
+    con.commit()
+    return got, apply_folder(con, root)
+
+
+def clear_folder(con, cwd=None):
+    """Every task again in this folder. -> whether it was set"""
+    ensure(con)
+    root = folder_root(cwd)
+    row = con.execute("SELECT * FROM commons_folders WHERE path = ?", (root,)).fetchone()
+    if not row:
+        return False
+    write_overrides(root, set(json.loads(row["off"] or "[]")), [])
+    con.execute("DELETE FROM commons_folders WHERE path = ?", (root,))
+    con.commit()
+    return True
+
+
+def apply_folder(con, root):
+    """Hide, in this folder, the installed tasks of the folder's server that its community does not keep on."""
+    row = con.execute("SELECT * FROM commons_folders WHERE path = ?", (root,)).fetchone()
+    keep = set(json.loads(row["keep"] or "[]"))
+    installed = {r[0] for r in con.execute("SELECT name FROM commons_tasks WHERE server IS ?", (row["server"],))}
+    off = sorted(installed - keep)
+    write_overrides(root, set(json.loads(row["off"] or "[]")), off)
+    con.execute("UPDATE commons_folders SET off = ? WHERE path = ?", (json.dumps(off), root))
+    con.commit()
+    return off
+
+
+def write_overrides(root, before, off):
+    """Rewrite this plugin's entries in the folder's skillOverrides: drop the ones it wrote before (still "off"),
+    add the new ones, keep everything else the person or Claude Code wrote."""
+    path = Path(root) / SETTINGS_LOCAL
+    data = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except ValueError:
+            raise ServerError(f"{path} is not valid JSON: fix it, then run this again")
+    over = dict(data.get("skillOverrides") or {})
+    for name in before:
+        if over.get(name) == "off":
+            del over[name]
+    over.update((name, "off") for name in off)
+    if over:
+        data["skillOverrides"] = over
+    else:
+        data.pop("skillOverrides", None)
+    if not data and not path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".musain-tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+    exclude = Path(root) / ".git" / "info" / "exclude"     # a personal setting: never committed by accident
+    if exclude.parent.parent.is_dir():
+        have = exclude.read_text() if exclude.exists() else ""
+        if str(SETTINGS_LOCAL) not in have.split("\n"):
+            exclude.parent.mkdir(exist_ok=True)
+            exclude.write_text(have + ("" if not have or have.endswith("\n") else "\n") + f"{SETTINGS_LOCAL}\n")
+
+
+def sync_folders(con, every=60):
+    """At a session start: ask again what each folder's community serves (tasks added to it, subscriptions
+    changed) and hide, in each folder, what was installed since. A folder that is gone is forgotten."""
+    ensure(con)
+    for row in con.execute("SELECT * FROM commons_folders").fetchall():
+        if not os.path.isdir(row["path"]):
+            con.execute("DELETE FROM commons_folders WHERE path = ?", (row["path"],))
+            continue
+        if db.now() - (row["synced"] or 0) >= every:
+            try:
+                got = call(con, f"/api/community/{urllib.parse.quote(row['community'])}/tasks", server=row["server"])
+                con.execute("UPDATE commons_folders SET keep = ?, title = ?, synced = ? WHERE path = ?",
+                            (json.dumps(sorted(set(got["tasks"]) | set(got.get("singles") or []))),
+                             got.get("title") or row["title"], db.now(), row["path"]))
+            except ServerError:
+                pass                                   # keep what we knew
+        try:
+            apply_folder(con, row["path"])
+        except (OSError, ServerError):
+            continue
+    con.commit()
+
+
+def folder_cli(con, arg, out):
+    root = folder_root()
+    if arg == "--none":
+        print(f"{root}: every task again, from the next session." if clear_folder(con) else
+              f"{root} was not set to a community.", file=out)
+        return 0
+    if arg:
+        got, off = set_folder(con, arg)
+        print(f"{root} is set to {got['title']}. From the next session here, your assistant gets its tasks "
+              f"and those you took one by one; {len(off)} other task{'s' if len(off) != 1 else ''} "
+              f"{'are' if len(off) != 1 else 'is'} hidden here ({SETTINGS_LOCAL}). Sessions here count for "
+              f"{got['title']}.", file=out)
+        if not got.get("subscribed"):
+            print(f"You are not subscribed to {got['title']}: subscribe on the site to get its tasks.", file=out)
+        return 0
+    row = folder_of(con, os.getcwd())
+    if not row:
+        print(f"{root} is not set to a community: every task you have is on here, and a session counts for the "
+              f"narrowest community you subscribed to that has the task.", file=out)
+        return 0
+    off = json.loads(row["off"] or "[]")
+    print(f"{row['path']} is set to {row['title']}. Hidden here: {', '.join(off) or 'nothing'}.", file=out)
     return 0

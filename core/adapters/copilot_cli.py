@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from musain import hookio, records  # noqa: E402
+from musain import hookio  # noqa: E402
 
 TOOL = "copilot_cli"
 SHELLS = ("bash", "powershell")
@@ -60,17 +60,17 @@ def to_records(payload):
     event = payload.get("hook_event_name")
     common = {"tool": TOOL, "session": payload.get("session_id"), "cwd": payload.get("cwd")}
     if event == "SessionStart":
-        return [records.make("session_start", source=payload.get("source"), **common)]
+        return [hookio.record("session_start", source=payload.get("source"), **common)]
     if event == "SessionEnd":
-        return [records.make("session_end", **common)]
+        return [hookio.record("session_end", **common)]
     if event == "UserPromptSubmit":
-        return [records.make("prompt", text=payload.get("prompt") or "", **common)]
+        return [hookio.record("prompt", text=payload.get("prompt") or "", **common)]
     if event == "Stop":
         text, model, skills = transcript_turn(payload["transcript_path"]) if payload.get("transcript_path") \
             else ("", None, set())
         extra = {"model": model} if model else {}
-        out = [records.make("skill", folder=f, **common) for f in sorted(skills)]
-        return out + [records.make("turn_end", text=text, tool_outputs=[], **common, **extra)]
+        out = [hookio.record("skill", folder=f, **common) for f in sorted(skills)]
+        return out + [hookio.record("turn_end", text=text, tool_outputs=[], **common, **extra)]
     if event == "PostToolUse":
         name = payload.get("tool_name") or "unknown"
         tool_input = payload.get("tool_input") or {}
@@ -78,8 +78,8 @@ def to_records(payload):
             result = payload.get("tool_result") or {}
             output = result.get("text_result_for_llm") if isinstance(result, dict) else hookio.flatten(result)
             command = tool_input.get("command") if isinstance(tool_input, dict) else ""
-            out = [records.make("skill", folder=f, **common) for f in hookio.skill_folders(command or "", common["cwd"])]
-            return out + [records.make("shell", command=command or "", output=output or "", exit_code=None, **common)]
+            out = [hookio.record("skill", folder=f, **common) for f in hookio.skill_folders(command or "", common["cwd"])]
+            return out + [hookio.record("shell", command=command or "", output=output or "", exit_code=None, **common)]
         return hookio.tool_records(name, tool_input, common)
     return []
 

@@ -35,7 +35,6 @@ TOOLS = {
                 "events": {"SessionStart": (20, None), "SessionEnd": (20, None), "UserPromptSubmit": (10, None),
                            "PostToolUse": (10, None), "Stop": (20, None)}},
 }
-NAMES = {"codex": "Codex", "gemini": "Gemini CLI", "cursor": "Cursor", "copilot": "GitHub Copilot CLI"}
 MARK = "/adapters/"          # every command this file writes runs <core>/adapters/<tool>.py
 CLAUDE = """Claude Code installs the hooks through its plugin store:
 

@@ -1,12 +1,29 @@
 """What every adapter shares: read the hook's JSON, pick the packs, hand the record to the core.
 
 An adapter never changes the prompt and never breaks the session: any error is swallowed and it exits 0.
+
+The records every adapter produces, whatever the tool (made with record()):
+
+A record is a dict with "kind", "tool", "session", "cwd", "ts" and the fields below.
+Records are handed to the core and the packs in memory; only what a pack chooses to keep is stored.
+
+session_start  source (startup, resume, ...)
+session_end
+prompt         text: what the person typed (stored only if an installed pack asks for prompts)
+skill          plugin, name, or folder: a skill was loaded (tools without plugins give the bare name or folder)
+shell          command, output, exit_code: a shell command ran
+turn_end       text: the assistant's text this turn; tool_outputs: tool output strings, if the tool has them
+               (marks in shell outputs are also picked up from the shell records)
+tool           name: any tool call; path: the file it touched, if any; edit: true when it changed that file
+
+Any record may also carry "model": the name of the model answering in this session, when the tool gives it.
 """
 
 import json
 import os
 import re
 import sys
+import time
 
 from . import engine, export, packs as packs_mod, store as db
 from .skills import split_name  # noqa: F401  (the adapters take it from here)
@@ -69,10 +86,18 @@ def strings(value, depth=0):
     return []
 
 
+KINDS = ("session_start", "session_end", "prompt", "skill", "shell", "turn_end", "tool")
+
+
+def record(kind, tool, session=None, cwd=None, **fields):
+    if kind not in KINDS:
+        raise ValueError(f"unknown record kind {kind!r}")
+    return {"kind": kind, "tool": tool, "session": session, "cwd": cwd, "ts": time.time(), **fields}
+
+
 def tool_records(name, tool_input, common, edit=None):
     """Records for one tool call of any tool: a "tool" record per file it touched (or one with no path),
     plus a "skill" record when it read a skill's SKILL.md (tools that load a skill by reading the file)."""
-    from . import records
     tool_input = tool_input if isinstance(tool_input, dict) else {"value": tool_input}
     edits = (name or "").lower() in EDIT_NAMES if edit is None else edit
     paths = [tool_input[k] for k in PATH_KEYS if isinstance(tool_input.get(k), str) and tool_input.get(k)]
@@ -80,8 +105,8 @@ def tool_records(name, tool_input, common, edit=None):
         paths += PATCH_FILE_RX.findall(" ".join(strings(tool_input)))
     cwd = common.get("cwd")
     paths = [os.path.normpath(p if os.path.isabs(p) or not cwd else os.path.join(cwd, p)) for p in paths]
-    out = [records.make("tool", name=name or "unknown", path=p, edit=edits, **common) for p in paths] or \
-          [records.make("tool", name=name or "unknown", path=None, edit=False, **common)]
+    out = [record("tool", name=name or "unknown", path=p, edit=edits, **common) for p in paths] or \
+          [record("tool", name=name or "unknown", path=None, edit=False, **common)]
     seen = set()
     for text in strings(tool_input) + paths:
         candidates = skill_folders(text, cwd)
@@ -90,7 +115,7 @@ def tool_records(name, tool_input, common, edit=None):
         for f in candidates:
             if f not in seen and not edits:
                 seen.add(f)
-                out.append(records.make("skill", folder=f, **common))
+                out.append(record("skill", folder=f, **common))
     return out
 
 

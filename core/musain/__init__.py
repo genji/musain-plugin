@@ -1,7 +1,7 @@
 """musain core: one local store, skill versions, consent, export and a local page.
 
 Tools (Claude Code, Codex CLI, Gemini CLI, ...) reach it through adapters that turn their events
-into common records (records.py). Skills and their metrics come in packs (packs.py).
+into common records (hookio.py). Skills and their metrics come in packs (packs.py).
 """
 
 import os
